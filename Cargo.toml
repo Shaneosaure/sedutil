@@ -18,7 +18,7 @@ zeroize = "1.9"
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 rpassword = "7.5.4"
-windows-sys = { version = "0.61.2", features = [
+windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_Storage_IscsiDisc",
