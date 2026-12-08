@@ -17,12 +17,14 @@ const USAGE: &str = r"Usage: sedutil-rs inspect --json \\.\PhysicalDriveN
        sedutil-rs inspect-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--range N] [--compat-rw-session]
        sedutil-rs provision-check --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs psid-revert --dry-run --serial SERIAL --json \\.\PhysicalDriveN
-       sedutil-rs unlock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--auto-mount]
-       sedutil-rs lock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--auto-unmount]
+       sedutil-rs enable-lr0-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs unlock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-mount]
+       sedutil-rs lock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-unmount]
        sedutil-rs --version
 
 Inspect a USB/SCSI disk or change its global locking range state on Windows x64.
-Run from an elevated terminal. The lock command requires an offline disk or --auto-unmount.";
+Run from an elevated terminal. By default, lock-lr0 takes the disk offline
+before locking and unlock-lr0 brings it online after a verified unlock.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -48,7 +50,7 @@ enum Action {
     SetLr0 {
         index: u32,
         serial: String,
-        locked: bool,
+        operation: Lr0Operation,
         manage_mount: bool,
     },
 }
@@ -57,6 +59,13 @@ enum Action {
 enum DiagnosticKind {
     ProvisionCheck,
     PsidRevertDryRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lr0Operation {
+    EnableLocking,
+    Lock,
+    Unlock,
 }
 
 fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
@@ -86,6 +95,19 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
                 index: disk_index(device)?,
                 serial: disk_serial(serial)?,
                 kind: DiagnosticKind::PsidRevertDryRun,
+            })
+        }
+        [cmd, profile, serial_flag, serial, json, device]
+            if cmd == "enable-lr0-locking"
+                && profile == "--legacy-scsi-salt"
+                && serial_flag == "--serial"
+                && json == "--json" =>
+        {
+            Ok(Action::SetLr0 {
+                index: disk_index(device)?,
+                serial: disk_serial(serial)?,
+                operation: Lr0Operation::EnableLocking,
+                manage_mount: false,
             })
         }
         [
@@ -120,27 +142,43 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
         ] if (cmd == "inspect-lr0" || cmd == "unlock-lr0" || cmd == "lock-lr0")
             && profile == "--legacy-scsi-salt"
             && serial_flag == "--serial"
-            && json == "--json"
-            && (options.is_empty()
-                || matches!(options, [flag] if
-                    (cmd == "inspect-lr0" && flag == "--compat-rw-session")
-                    || (cmd == "lock-lr0" && flag == "--auto-unmount")
-                    || (cmd == "unlock-lr0" && flag == "--auto-mount"))) =>
+            && json == "--json" =>
         {
             let serial = disk_serial(serial)?;
             let index = disk_index(device)?;
             if cmd == "inspect-lr0" {
+                let compat_rw_session = match options {
+                    [] => false,
+                    [flag] if flag == "--compat-rw-session" => true,
+                    _ => return Err("unsupported inspect-lr0 options (see --help)"),
+                };
                 Ok(Action::InspectLr0 {
                     index,
                     serial,
-                    compat_rw_session: !options.is_empty(),
+                    compat_rw_session,
                 })
             } else {
+                let locked = cmd == "lock-lr0";
+                let (enable, disable) = if locked {
+                    ("--auto-unmount", "--no-auto-unmount")
+                } else {
+                    ("--auto-mount", "--no-auto-mount")
+                };
+                let manage_mount = match options {
+                    [] => true,
+                    [flag] if flag == enable => true,
+                    [flag] if flag == disable => false,
+                    _ => return Err("unsupported lock or unlock options (see --help)"),
+                };
                 Ok(Action::SetLr0 {
                     index,
                     serial,
-                    locked: cmd == "lock-lr0",
-                    manage_mount: !options.is_empty(),
+                    operation: if locked {
+                        Lr0Operation::Lock
+                    } else {
+                        Lr0Operation::Unlock
+                    },
+                    manage_mount,
                 })
             }
         }
@@ -245,13 +283,13 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         Action::SetLr0 {
             index,
             serial,
-            locked,
+            operation,
             manage_mount,
         } => {
             let report = windows::set_lr0(
                 format!("{DEVICE_PREFIX}{index}"),
                 &serial,
-                locked,
+                operation,
                 manage_mount,
             )?;
             serde_json::to_writer_pretty(&mut out, &report)?;
@@ -436,8 +474,8 @@ mod tests {
             Ok(Action::SetLr0 {
                 index: 23,
                 serial: "T7-123".into(),
-                locked: false,
-                manage_mount: false,
+                operation: Lr0Operation::Unlock,
+                manage_mount: true,
             })
         );
         args[0] = "lock-lr0".into();
@@ -446,8 +484,8 @@ mod tests {
             Ok(Action::SetLr0 {
                 index: 23,
                 serial: "T7-123".into(),
-                locked: true,
-                manage_mount: false,
+                operation: Lr0Operation::Lock,
+                manage_mount: true,
             })
         );
         args.push("--compat-rw-session".into());
@@ -461,10 +499,56 @@ mod tests {
     }
 
     #[test]
-    fn mount_flags_are_opt_in_and_specific_to_the_operation() {
-        for (command, correct, incorrect, locked) in [
-            ("lock-lr0", "--auto-unmount", "--auto-mount", true),
-            ("unlock-lr0", "--auto-mount", "--auto-unmount", false),
+    fn enable_locking_requires_the_serial_and_profile_and_rejects_mount_flags() {
+        let mut args: Vec<OsString> = [
+            "enable-lr0-locking",
+            "--legacy-scsi-salt",
+            "--serial",
+            "T7-123",
+            "--json",
+            r"\\.\PhysicalDrive23",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        assert_eq!(
+            parse_args(&args),
+            Ok(Action::SetLr0 {
+                index: 23,
+                serial: "T7-123".into(),
+                operation: Lr0Operation::EnableLocking,
+                manage_mount: false,
+            })
+        );
+        args.push("--auto-unmount".into());
+        assert!(parse_args(&args).is_err());
+        args.pop();
+        args[3] = "".into();
+        assert!(parse_args(&args).is_err());
+        args[3] = "T7-123".into();
+        args[1] = "--password".into();
+        assert!(parse_args(&args).is_err());
+    }
+
+    #[test]
+    fn mount_flags_support_manual_mode_and_legacy_scripts() {
+        for (command, enable, disable, wrong_enable, wrong_disable, operation) in [
+            (
+                "lock-lr0",
+                "--auto-unmount",
+                "--no-auto-unmount",
+                "--auto-mount",
+                "--no-auto-mount",
+                Lr0Operation::Lock,
+            ),
+            (
+                "unlock-lr0",
+                "--auto-mount",
+                "--no-auto-mount",
+                "--auto-unmount",
+                "--no-auto-unmount",
+                Lr0Operation::Unlock,
+            ),
         ] {
             let mut args: Vec<_> = [
                 command,
@@ -473,25 +557,34 @@ mod tests {
                 "T7-123",
                 "--json",
                 r"\\.\PhysicalDrive23",
-                correct,
             ]
             .into_iter()
             .map(OsString::from)
             .collect();
-            assert_eq!(
-                parse_args(&args),
-                Ok(Action::SetLr0 {
-                    index: 23,
-                    serial: "T7-123".into(),
-                    locked,
-                    manage_mount: true,
-                })
-            );
-            args.push(correct.into());
+            for (option, manage_mount) in [(enable, true), (disable, false)] {
+                args.push(option.into());
+                assert_eq!(
+                    parse_args(&args),
+                    Ok(Action::SetLr0 {
+                        index: 23,
+                        serial: "T7-123".into(),
+                        operation,
+                        manage_mount,
+                    })
+                );
+                args.push(option.into());
+                assert!(parse_args(&args).is_err());
+                args.truncate(6);
+            }
+            args.push(enable.into());
+            args.push(disable.into());
             assert!(parse_args(&args).is_err());
-            args.pop();
-            args[6] = incorrect.into();
-            assert!(parse_args(&args).is_err());
+            args.truncate(6);
+            for option in [wrong_enable, wrong_disable] {
+                args.push(option.into());
+                assert!(parse_args(&args).is_err());
+                args.pop();
+            }
         }
     }
 

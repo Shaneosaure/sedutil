@@ -92,18 +92,16 @@ and capacity. Disk numbers can change after reconnecting the drive.
 Get-Disk | Select-Object Number, FriendlyName, SerialNumber, BusType, Size
 ```
 
-Replace `N` with the number of that exact disk. Use the C++ pre-release from
-its own directory for the comparison.
+Replace `N` with the number of that exact disk.
 
 ```powershell
 .\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe inspect --json '\\.\PhysicalDriveN'
-.\sedutil-cli.exe --legacy-scsi-salt --query --json '\\.\PhysicalDriveN'
 ```
 
-Compare the derived salt, Opal V2 base ComID and the Locking flags. Record
-the OS, model, firmware and bridge/driver together with the result. The test
-fixtures are synthetic. Support for a specific drive and firmware requires
-this hardware check.
+Compare the derived salt, Opal V2 base ComID and Locking flags with the
+test disk's baseline. Record the OS, model, firmware and bridge/driver
+together with the result. The test fixtures are synthetic. Support for a
+specific drive and firmware requires this hardware check.
 
 ## Read global locking range (LR0)
 
@@ -171,6 +169,23 @@ the destructive effect of a real revert. It takes no PSID and always
 reports `psid_verified: false`. The CLI accepts `psid-revert` only with
 `--dry-run`.
 
+## Enable global locking range (LR0)
+
+On a test disk with an active Locking SP, run this once if `inspect-lr0`
+reports either locking-enable flag as false. Use the same physical disk
+path and Windows serial number required by `inspect-lr0`.
+
+```powershell
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe enable-lr0-locking --legacy-scsi-salt --serial $serial --json $device
+```
+
+The command authenticates as Admin1 in a read/write session. It requires
+an unlocked LR0, sets `ReadLockEnabled` and `WriteLockEnabled`, and reads
+back the LR0 state before closing the session. It leaves the range unlocked
+and keeps the current Windows disk state. If both flags are already set,
+the report shows `changed: false`. On an ambiguous response, inspect LR0
+before retrying.
+
 ## Unlock global locking range (LR0)
 
 Select the intended USB disk in elevated PowerShell and set `$serial` to its
@@ -184,8 +199,11 @@ This command authenticates once as Admin1 in a read/write session. It reads
 LR0 before sending a single Set of `ReadLocked` and `WriteLocked` to false.
 It skips the Set when both bits are already clear. A second Get after Set
 verifies both lock bits and the prior range geometry and locking-enable
-settings before the CLI closes the session. The JSON reports `changed`,
-`lr0_before` and the verified `lr0` state.
+settings before the CLI closes the session. It then brings the disk online
+and refreshes its partition information, including when LR0 is already
+unlocked. Windows applies its existing mount and drive letter policy. If
+the Windows step fails, the error reports that the Opal unlock was verified.
+The JSON reports `changed`, `lr0_before` and the verified `lr0` state.
 
 On an ambiguous Set response or failed readback, inspect LR0 separately
 before retrying. Authentication or Set is never resent automatically.
@@ -196,50 +214,39 @@ both zero even though LR0 covers the user-addressable LBA range.
 
 ## Lock global locking range (LR0)
 
-Use the same identity selection as for unlock. Close files and applications
-using the target disk, then take that disk offline in Windows. Keep it
-offline until the explicit lock test and the subsequent unlock complete.
+Use the same identity selection as for unlock and close files and
+applications using the target disk.
 
 ```powershell
 .\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe lock-lr0 --legacy-scsi-salt --serial $serial --json $device
 ```
 
-The command requires Windows to report the disk offline before the password
-prompt and again immediately before Set. It checks both times on the same
-physical disk handle. It also requires both LR0 locking-enable flags to be
-set. It changes only ReadLocked and WriteLocked to true, checks readback
-and closes the session. Both lock commands use the same JSON fields and
-ambiguous-outcome handling. Windows online/offline transitions are managed
-by the operator.
+After authentication and the initial LR0 read, the command requires both
+LR0 locking-enable flags to be set. It takes the identified disk offline
+and verifies the Windows state on the same handle before any LR0 Set. It
+changes only ReadLocked and WriteLocked to true, checks readback and closes
+the session. The disk stays offline if a later Opal step fails. Inspect LR0
+before bringing it back online after an ambiguous result.
 
-For hardware acceptance, start with an unlocked disk and a verified witness
-file. Confirm that `lock-lr0` fails before prompting while the disk is
-online. After taking the disk offline, expect `changed: true` and both lock
-bits set. A second lock should return `changed: false`. Use `unlock-lr0`
-while it is still offline, verify both bits clear, then bring the disk online
-in Windows. Refresh the storage cache if needed and verify the witness
-file's SHA-256. Avoid concurrent changes to Windows disk state during the
-test. The attribute checks are snapshots.
+For hardware acceptance, start with an online, unlocked disk and a verified
+witness file. After `lock-lr0`, expect `changed: true`, both lock bits set
+and the disk offline in Windows. A second lock should return `changed: false`.
+After `unlock-lr0`, check that both bits are clear, Windows sees the disk
+online and the witness file's SHA-256 matches. Avoid concurrent changes to
+Windows disk state during the test.
 
-### Optional Windows unmount and mount
+### Manual Windows disk state
 
 ```powershell
-.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe lock-lr0 --legacy-scsi-salt --serial $serial --json $device --auto-unmount
-.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe unlock-lr0 --legacy-scsi-salt --serial $serial --json $device --auto-mount
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe lock-lr0 --legacy-scsi-salt --serial $serial --json $device --no-auto-unmount
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe unlock-lr0 --legacy-scsi-salt --serial $serial --json $device --no-auto-mount
 ```
 
-Close files and applications on the disk before using `--auto-unmount`.
-After authentication and the initial LR0 read, it takes the identified
-disk offline and verifies its Windows state before any LR0 Set. The disk
-stays offline if a later Opal step fails. Inspect LR0 before bringing it
-back online after an ambiguous result.
-
-`--auto-mount` brings the disk online and refreshes its partition
-information after a verified unlock and session close. It also works if
-LR0 is already unlocked. Windows applies its existing mount and drive
-letter policy. The CLI does not assign a letter or change global automount
-settings. If the Windows step fails after unlock, the error distinguishes
-that failure from the successful Opal transition.
+With `--no-auto-unmount`, take the disk offline before running `lock-lr0`.
+The command checks this before prompting and again before any LR0 Set.
+With `--no-auto-mount`, bring the disk online yourself after a successful
+`unlock-lr0`. Existing scripts can still pass `--auto-unmount` and
+`--auto-mount` to request the default behavior explicitly.
 
 ## CI, release and maintenance
 
@@ -275,7 +282,7 @@ The patched Windows C++ reference is available as [sedutil-win-v0.1.0-rc.1](http
 
 | Milestone | Acceptance criterion |
 | --- | --- |
-| USB/SCSI inspection | The Rust and C++ tools agree on the test T7's salt, ComID and Locking flags. |
+| USB/SCSI inspection | The CLI reports the test T7's expected salt, ComID and Locking flags. |
 | Authenticated inspection | Read LR0 with the existing Admin1 credential via masked input. Select the compatibility profile explicitly and bound authentication to one attempt. Test malformed Opal packet and token responses and timeouts using replay fixtures. |
 | Lock and unlock | Verify the selected physical drive by identity. Complete a lock, USB power cycle and unlock with the test file's SHA-256 preserved. |
 | Provision and PSID Revert | Gate destructive operations on the exact disk identity and confirmation. Verify the post-operation state and handle ambiguous completion without automatic retries. Validate on expendable media. |
