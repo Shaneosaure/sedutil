@@ -8,6 +8,10 @@ fn version_and_help_work_without_a_device() {
     let help = Command::new(exe).arg("--help").output().unwrap();
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("inspect --json"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("inspect-locking --legacy-scsi-salt"));
+    assert!(help.contains("provision-check --serial"));
+    assert!(help.contains("psid-revert --dry-run"));
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert!(version.status.success());
     assert_eq!(
@@ -21,6 +25,23 @@ fn destructive_commands_and_volume_paths_are_rejected_by_the_cli() {
     let exe = env!("CARGO_BIN_EXE_sedutil-rs");
     for args in [
         &["psid-revert", r"\\.\PhysicalDrive0"][..],
+        &[
+            "psid-revert",
+            "--serial",
+            "T7-123",
+            "--json",
+            r"\\.\PhysicalDrive0",
+        ][..],
+        &[
+            "psid-revert",
+            "--dry-run",
+            "--psid",
+            "invalid",
+            "--serial",
+            "T7-123",
+            "--json",
+            r"\\.\PhysicalDrive0",
+        ][..],
         &["inspect", "--json", "D:"][..],
     ] {
         let out = Command::new(exe).args(args).output().unwrap();
