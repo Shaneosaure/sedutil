@@ -15,7 +15,7 @@ use sedutil_rs::{
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::opal;
+use crate::{DiagnosticKind, diagnostics, opal};
 use windows_sys::Win32::{
     Storage::{
         FileSystem::{BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE},
@@ -92,7 +92,26 @@ pub struct AuthenticatedReport {
     authority: &'static str,
     credential_profile: &'static str,
     session_mode: &'static str,
-    lr0: opal::Lr0,
+    lr0: opal::LockingRange,
+}
+
+#[derive(Serialize)]
+pub struct LockingReport {
+    #[serde(flatten)]
+    inspection: Report,
+    authority: &'static str,
+    credential_profile: &'static str,
+    session_mode: &'static str,
+    #[serde(flatten)]
+    locking: opal::LockingInspection,
+}
+
+#[derive(Serialize)]
+pub struct DiagnosticReport {
+    #[serde(flatten)]
+    inspection: Report,
+    #[serde(flatten)]
+    diagnostic: diagnostics::Diagnostic,
 }
 
 #[derive(Serialize)]
@@ -117,6 +136,19 @@ struct Admin1Target {
 pub fn inspect(path: String) -> Result<Report> {
     let (_, report, _) = probe(path)?;
     Ok(report)
+}
+
+pub fn diagnose(
+    path: String,
+    expected_serial: &str,
+    kind: DiagnosticKind,
+) -> Result<DiagnosticReport> {
+    let (_, inspection, _) = verified_probe(path, expected_serial)?;
+    let diagnostic = diagnostics::evaluate(&inspection.discovery, kind);
+    Ok(DiagnosticReport {
+        inspection,
+        diagnostic,
+    })
 }
 
 pub fn inspect_lr0(
@@ -149,6 +181,41 @@ pub fn inspect_lr0(
             "read-only"
         },
         lr0,
+    })
+}
+
+pub fn inspect_locking(
+    path: String,
+    expected_serial: &str,
+    compat_rw_session: bool,
+    range: Option<u16>,
+) -> Result<LockingReport> {
+    let Admin1Target {
+        mut disk,
+        inspection,
+        com_id,
+        salt,
+    } = admin1_target(path, expected_serial)?;
+    let password = prompt_admin1("Read locking ranges", &inspection.device, expected_serial)?;
+    let locking = opal::read_locking(
+        &mut disk,
+        com_id,
+        std::process::id(),
+        compat_rw_session,
+        password,
+        &salt,
+        range,
+    )?;
+    Ok(LockingReport {
+        inspection,
+        authority: "Admin1",
+        credential_profile: "legacy-scsi-salt",
+        session_mode: if compat_rw_session {
+            "read-write"
+        } else {
+            "read-only"
+        },
+        locking,
     })
 }
 
@@ -201,10 +268,7 @@ pub fn set_lr0(
 }
 
 fn admin1_target(path: String, expected_serial: &str) -> Result<Admin1Target> {
-    let (disk, inspection, salt) = probe(path)?;
-    if inspection.serial_number.as_deref() != Some(expected_serial) {
-        return Err("disk serial does not match the selected device".into());
-    }
+    let (disk, inspection, salt) = verified_probe(path, expected_serial)?;
     let discovery = &inspection.discovery;
     if !discovery.tper.as_ref().is_some_and(|tper| tper.sync)
         || !discovery
@@ -217,18 +281,21 @@ fn admin1_target(path: String, expected_serial: &str) -> Result<Admin1Target> {
                 .into(),
         );
     }
-    let com_id = discovery
-        .opal_v2
-        .as_ref()
-        .filter(|opal| opal.base_com_id >= 0x1000 && opal.number_of_com_ids > 0)
-        .ok_or("missing or invalid Opal v2 ComID")?
-        .base_com_id;
+    let com_id = diagnostics::opal_com_id(discovery).ok_or("missing or invalid Opal v2 ComID")?;
     Ok(Admin1Target {
         disk,
         inspection,
         com_id,
         salt,
     })
+}
+
+fn verified_probe(path: String, expected_serial: &str) -> Result<(Disk, Report, [u8; 20])> {
+    let target = probe(path)?;
+    if target.1.serial_number.as_deref() != Some(expected_serial) {
+        return Err("disk serial does not match the selected device".into());
+    }
+    Ok(target)
 }
 
 fn prompt_admin1(action: &str, device: &str, serial: &str) -> Result<Zeroizing<String>> {

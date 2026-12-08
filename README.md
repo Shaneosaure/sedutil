@@ -131,6 +131,46 @@ write enable and lock flags. The existing `discovery` object still describes
 the drive-wide Discovery 0 state. On error, the command returns a nonzero
 exit status and reports the failed stage or Opal status.
 
+## Read locking ranges and MaxRanges
+
+On a provisioned test disk, use the same serial and Admin1 credential as
+for `inspect-lr0`.
+
+```powershell
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe inspect-locking --legacy-scsi-salt --serial $serial --json $device
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe inspect-locking --legacy-scsi-salt --serial $serial --json $device --range 1
+```
+
+The CLI opens one authenticated session and reads `LockingInfo.MaxRanges`
+followed by the selected Locking table rows. The JSON reports `max_ranges`
+and an array of `ranges` indexed from LR0. LR0 is the global row and comes
+in addition to the numbered rows counted by MaxRanges. An unfiltered scan
+reads up to 256 rows including LR0. Specify `--range N` to read one row on
+devices advertising more. `--compat-rw-session` selects the compatibility
+session mode while the command reads the same cells.
+
+## Check provisioning and preview a PSID Revert
+
+Select the exact USB disk by serial in elevated PowerShell. These commands
+read SCSI identity and Discovery 0 without opening an authenticated session.
+
+```powershell
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe provision-check --serial $serial --json $device
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe psid-revert --dry-run --serial $serial --json $device
+```
+
+`provision-check` reports `discovery_checks_pass` and any `blockers`.
+It checks for a synchronous TPer, an Opal V2 ComID, supported and inactive
+locking, and a known Block SID state with SID matching MSID and SID
+authentication unblocked. A passing result means the observed Discovery 0
+state meets these checks. The command returns a JSON report even when checks
+fail. Identity mismatches and transport errors return a nonzero exit status.
+
+The PSID preview reports the target, its Opal transport capabilities, and
+the destructive effect of a real revert. It takes no PSID and always
+reports `psid_verified: false`. The CLI accepts `psid-revert` only with
+`--dry-run`.
+
 ## Unlock global locking range (LR0)
 
 Select the intended USB disk in elevated PowerShell and set `$serial` to its

@@ -21,6 +21,9 @@ const SYNC_SESSION: [u8; 8] = [0, 0, 0, 0, 0, 0, 0xff, 3];
 const LOCKING_SP: [u8; 8] = [0, 0, 2, 5, 0, 0, 0, 2];
 const ADMIN1: [u8; 8] = [0, 0, 0, 9, 0, 1, 0, 1];
 const LR0: [u8; 8] = [0, 0, 8, 2, 0, 0, 0, 1];
+const LOCKING_INFO: [u8; 8] = [0, 0, 8, 1, 0, 0, 0, 1];
+const MAX_RANGES_COLUMN: u8 = 4;
+const MAX_RANGES_PER_SCAN: u16 = 255;
 const GET: [u8; 8] = [0, 0, 0, 6, 0, 0, 0, 0x16];
 const SET: [u8; 8] = [0, 0, 0, 6, 0, 0, 0, 0x17];
 
@@ -53,7 +56,7 @@ struct Session {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct Lr0 {
+pub(super) struct LockingRange {
     range_start: u64,
     range_length: u64,
     read_lock_enabled: bool,
@@ -65,8 +68,21 @@ pub(super) struct Lr0 {
 #[derive(Debug, Serialize)]
 pub(super) struct SetLr0Result {
     changed: bool,
-    lr0_before: Lr0,
-    lr0: Lr0,
+    lr0_before: LockingRange,
+    lr0: LockingRange,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct LockingInspection {
+    max_ranges: u16,
+    ranges: Vec<IndexedRange>,
+}
+
+#[derive(Debug, Serialize)]
+struct IndexedRange {
+    index: u16,
+    #[serde(flatten)]
+    state: LockingRange,
 }
 
 pub(super) fn read_lr0(
@@ -76,10 +92,73 @@ pub(super) fn read_lr0(
     compat_rw_session: bool,
     password: Zeroizing<String>,
     salt: &[u8; 20],
-) -> Result<Lr0> {
+) -> Result<LockingRange> {
     let session = open_session(transport, com_id, host, compat_rw_session, password, salt)?;
-    let values = read_range(transport, com_id, session)?;
+    let values = read_range(transport, com_id, session, 0)?;
     finish(transport, com_id, session, values)
+}
+
+pub(super) fn read_locking(
+    transport: &mut impl Transport,
+    com_id: u16,
+    host: u32,
+    compat_rw_session: bool,
+    password: Zeroizing<String>,
+    salt: &[u8; 20],
+    selected_range: Option<u16>,
+) -> Result<LockingInspection> {
+    let session = open_session(transport, com_id, host, compat_rw_session, password, salt)?;
+    let result = read_locking_rows(transport, com_id, session, selected_range)?;
+    finish(transport, com_id, session, result)
+}
+
+fn read_locking_rows(
+    transport: &mut impl Transport,
+    com_id: u16,
+    session: Session,
+    selected_range: Option<u16>,
+) -> Result<Result<LockingInspection>> {
+    let request = get_columns(
+        com_id,
+        session,
+        LOCKING_INFO,
+        MAX_RANGES_COLUMN,
+        MAX_RANGES_COLUMN,
+    );
+    let max_ranges = match session_call(
+        transport,
+        com_id,
+        session,
+        &request,
+        "GET LockingInfo.MaxRanges",
+        parse_max_ranges,
+    )? {
+        Ok(value) => value,
+        Err(error) => return Ok(Err(error)),
+    };
+    let span = match selected_range {
+        Some(index) if index <= max_ranges => index..=index,
+        Some(index) => {
+            return Ok(Err(
+                format!("LR{index} exceeds MaxRanges ({max_ranges})").into()
+            ));
+        }
+        None if max_ranges <= MAX_RANGES_PER_SCAN => 0..=max_ranges,
+        None => {
+            return Ok(Err(format!(
+                "MaxRanges is {max_ranges}. Select an individual range with --range"
+            )
+            .into()));
+        }
+    };
+    let mut ranges = Vec::new();
+    for index in span {
+        match read_range(transport, com_id, session, index)? {
+            Ok(state) => ranges.push(IndexedRange { index, state }),
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+    Ok(Ok(LockingInspection { max_ranges, ranges }))
 }
 
 pub(super) fn set_lr0(
@@ -92,7 +171,7 @@ pub(super) fn set_lr0(
 ) -> Result<SetLr0Result> {
     let operation = if locked { "lock" } else { "unlock" };
     let session = open_session(transport, com_id, host, true, password, salt)?;
-    let before = match read_range(transport, com_id, session)? {
+    let before = match read_range(transport, com_id, session, 0)? {
         Ok(before) => before,
         Err(error) => return finish(transport, com_id, session, Err(error)),
     };
@@ -100,7 +179,7 @@ pub(super) fn set_lr0(
         let error = "lock-lr0 requires both LR0 locking-enable flags to be set";
         return finish(transport, com_id, session, Err(error.into()));
     }
-    let expected = Lr0 {
+    let expected = LockingRange {
         read_locked: locked,
         write_locked: locked,
         ..before
@@ -132,7 +211,7 @@ pub(super) fn set_lr0(
         return finish(transport, com_id, session, Err(error.into()));
     }
 
-    let after = read_range(transport, com_id, session).map_err(|e| {
+    let after = read_range(transport, com_id, session, 0).map_err(|e| {
         format!("SET LR0 acknowledged but verification failed: {e}. Inspect LR0 before retrying")
     })?;
     let result = after
@@ -199,9 +278,19 @@ fn read_range(
     transport: &mut impl Transport,
     com_id: u16,
     session: Session,
-) -> Result<Result<Lr0>> {
-    let request = get_lr0(com_id, session);
-    session_call(transport, com_id, session, &request, "GET LR0", parse_lr0)
+    index: u16,
+) -> Result<Result<LockingRange>> {
+    let [high, low] = index.to_be_bytes();
+    let object = if index == 0 {
+        LR0
+    } else {
+        [0, 0, 8, 2, 0, 3, high, low]
+    };
+    let request = get_columns(com_id, session, object, 3, 8);
+    let stage = format!("GET LR{index}");
+    session_call(transport, com_id, session, &request, &stage, |payload| {
+        parse_range(payload, index)
+    })
 }
 
 // An outer error means there was no complete reply for this session. A
@@ -291,11 +380,17 @@ fn start_session(
     frame(com_id, Session::default(), &args)
 }
 
-fn get_lr0(com_id: u16, session: Session) -> Zeroizing<[u8; OUT_LEN]> {
+fn get_columns(
+    com_id: u16,
+    session: Session,
+    object: [u8; 8],
+    first: u8,
+    last: u8,
+) -> Zeroizing<[u8; OUT_LEN]> {
     let mut args = Vec::new();
-    call(&mut args, LR0, GET);
+    call(&mut args, object, GET);
     args.extend_from_slice(&[
-        LIST, LIST, NAME, 3, 3, END_NAME, NAME, 4, 8, END_NAME, END_LIST, END_LIST,
+        LIST, LIST, NAME, 3, first, END_NAME, NAME, 4, last, END_NAME, END_LIST, END_LIST,
     ]);
     args.extend_from_slice(&STATUS_TRAILER);
     frame(com_id, session, &args)
@@ -527,20 +622,25 @@ fn sync_session(payload: &[u8], host: u32) -> Result<Session> {
     Ok(Session { host, tper })
 }
 
-fn parse_lr0(payload: &[u8]) -> Result<Lr0> {
-    let mut tokens = method_body(payload, "GET LR0")?;
+fn parse_columns<const N: usize>(
+    payload: &[u8],
+    stage: &str,
+    first: u8,
+) -> Result<[Option<u64>; N]> {
+    let mut tokens = method_body(payload, stage)?;
     tokens.expect(LIST)?;
     tokens.expect(LIST)?;
-    let mut columns = [None; 6];
+    let mut columns = [None; N];
     while tokens.peek() == Some(NAME) {
         tokens.expect(NAME)?;
         let column = tokens.uint()?;
-        if !(3..=8).contains(&column) {
-            return Err("unexpected LR0 column".into());
-        }
-        let target = &mut columns[(column - 3) as usize];
+        let target = column
+            .checked_sub(u64::from(first))
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| columns.get_mut(offset))
+            .ok_or_else(|| format!("{stage}: unexpected column {column}"))?;
         if target.is_some() {
-            return Err("duplicate LR0 column".into());
+            return Err(format!("{stage}: duplicate column {column}").into());
         }
         *target = Some(tokens.uint()?);
         tokens.expect(END_NAME)?;
@@ -548,8 +648,21 @@ fn parse_lr0(payload: &[u8]) -> Result<Lr0> {
     tokens.expect(END_LIST)?;
     tokens.expect(END_LIST)?;
     if !tokens.0.is_empty() {
-        return Err("unexpected GET LR0 tokens".into());
+        return Err(format!("{stage}: unexpected tokens").into());
     }
+    Ok(columns)
+}
+
+fn parse_max_ranges(payload: &[u8]) -> Result<u16> {
+    let [Some(max)] = parse_columns(payload, "GET LockingInfo.MaxRanges", MAX_RANGES_COLUMN)?
+    else {
+        return Err("GET LockingInfo.MaxRanges: missing MaxRanges value".into());
+    };
+    u16::try_from(max).map_err(|_| "MaxRanges does not fit the Locking Range UID".into())
+}
+
+fn parse_range(payload: &[u8], index: u16) -> Result<LockingRange> {
+    let columns = parse_columns(payload, &format!("GET LR{index}"), 3)?;
     let [
         Some(range_start),
         Some(range_length),
@@ -559,9 +672,9 @@ fn parse_lr0(payload: &[u8]) -> Result<Lr0> {
         Some(write_locked @ 0..=1),
     ] = columns
     else {
-        return Err("missing or invalid LR0 column values".into());
+        return Err(format!("missing or invalid LR{index} column values").into());
     };
-    Ok(Lr0 {
+    Ok(LockingRange {
         range_start,
         range_length,
         read_lock_enabled: read_enable == 1,
@@ -677,7 +790,7 @@ mod tests {
         }
     }
 
-    fn test_read(sim: &mut Sim) -> Result<Lr0> {
+    fn test_read(sim: &mut Sim) -> Result<LockingRange> {
         read_lr0(
             sim,
             COM_ID,
@@ -686,6 +799,124 @@ mod tests {
             Zeroizing::new("password".into()),
             &SALT,
         )
+    }
+
+    fn max_ranges_reply(value: &[u8]) -> Vec<u8> {
+        let mut payload = vec![LIST, LIST, NAME, MAX_RANGES_COLUMN];
+        payload.extend_from_slice(value);
+        payload.extend_from_slice(&[END_NAME, END_LIST, END_LIST]);
+        payload.extend_from_slice(&STATUS_TRAILER);
+        frame(COM_ID, SESSION, &payload).to_vec()
+    }
+
+    fn test_read_locking(sim: &mut Sim, range: Option<u16>) -> Result<LockingInspection> {
+        read_locking(
+            sim,
+            COM_ID,
+            HOST,
+            false,
+            Zeroizing::new("password".into()),
+            &SALT,
+            range,
+        )
+    }
+
+    #[test]
+    fn reads_max_ranges_global_and_numbered_rows_in_one_session() {
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                max_ranges_reply(&[1]),
+                lr0_reply(),
+                lr0_reply_with_flags(0, 0, 1),
+                frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let report = test_read_locking(&mut sim, None).unwrap();
+        assert_eq!(report.max_ranges, 1);
+        assert_eq!(report.ranges[0].index, 0);
+        assert_eq!(report.ranges[1].index, 1);
+        assert!(report.ranges[0].state.read_locked && report.ranges[1].state.write_locked);
+        assert_eq!(sim.sent.len(), 5);
+        for (request, (object, first, last)) in sim.sent[1..4].iter().zip([
+            (LOCKING_INFO, 4, 4),
+            (LR0, 3, 8),
+            ([0, 0, 8, 2, 0, 3, 0, 1], 3, 8),
+        ]) {
+            let payload = packet_payload(request, COM_ID, SESSION).unwrap();
+            assert_eq!(&payload[..2], &[CALL, 0xa8]);
+            assert_eq!(&payload[2..10], &object);
+            assert_eq!(&payload[11..19], &GET);
+            assert_eq!((payload[23], payload[27]), (first, last));
+        }
+        assert_eq!(
+            packet_payload(&sim.sent[4], COM_ID, SESSION).unwrap(),
+            [END_SESSION]
+        );
+    }
+
+    #[test]
+    fn reads_only_the_selected_range_when_max_ranges_is_large() {
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                max_ranges_reply(&[0x82, 0x01, 0x01]),
+                lr0_reply(),
+                frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let report = test_read_locking(&mut sim, Some(257)).unwrap();
+        assert_eq!(report.max_ranges, 257);
+        assert_eq!(report.ranges.len(), 1);
+        assert_eq!(report.ranges[0].index, 257);
+        let payload = packet_payload(&sim.sent[2], COM_ID, SESSION).unwrap();
+        assert_eq!(&payload[2..10], &[0, 0, 8, 2, 0, 3, 1, 1]);
+        assert_eq!(sim.sent.len(), 4);
+    }
+
+    #[test]
+    fn closes_after_invalid_range_selection_or_unrepresentable_max_ranges() {
+        for (value, range, message) in [
+            (&[0x01][..], Some(2), "exceeds MaxRanges"),
+            (&[0x82, 0x01, 0x00][..], None, "Select an individual range"),
+            (&[0x83, 0x01, 0x00, 0x00][..], None, "does not fit"),
+        ] {
+            let mut sim = Sim {
+                received: [
+                    sync_reply(HOST as u8),
+                    max_ranges_reply(value),
+                    frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let error = test_read_locking(&mut sim, range).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert_eq!(sim.sent.len(), 3);
+            assert_eq!(
+                packet_payload(&sim.sent[2], COM_ID, SESSION).unwrap(),
+                [END_SESSION]
+            );
+        }
+    }
+
+    #[test]
+    fn stops_sending_on_a_missing_locking_info_reply() {
+        let mut sim = Sim {
+            received: [sync_reply(HOST as u8)].into(),
+            ..Default::default()
+        };
+        let error = test_read_locking(&mut sim, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("GET LockingInfo.MaxRanges receive")
+        );
+        assert_eq!(sim.sent.len(), 2);
     }
 
     #[test]
@@ -707,7 +938,7 @@ mod tests {
         let result = test_read(&mut sim).unwrap();
         assert_eq!(
             result,
-            Lr0 {
+            LockingRange {
                 range_start: 0,
                 range_length: 0x1_0000_0001,
                 read_lock_enabled: true,
@@ -847,12 +1078,12 @@ mod tests {
             assert!(packet_payload(&reply[..prefix], COM_ID, SESSION).is_err());
         }
         for prefix in 0..payload.len() {
-            assert!(parse_lr0(&payload[..prefix]).is_err());
+            assert!(parse_range(&payload[..prefix], 0).is_err());
         }
         let mut duplicate = payload.to_vec();
         duplicate[7] = 3;
         assert!(
-            parse_lr0(&duplicate)
+            parse_range(&duplicate, 0)
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate")

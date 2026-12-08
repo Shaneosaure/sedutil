@@ -5,6 +5,8 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod diagnostics;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod opal;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod windows;
@@ -12,6 +14,9 @@ mod windows;
 const DEVICE_PREFIX: &str = r"\\.\PhysicalDrive";
 const USAGE: &str = r"Usage: sedutil-rs inspect --json \\.\PhysicalDriveN
        sedutil-rs inspect-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--compat-rw-session]
+       sedutil-rs inspect-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--range N] [--compat-rw-session]
+       sedutil-rs provision-check --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs psid-revert --dry-run --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs unlock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--auto-mount]
        sedutil-rs lock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--auto-unmount]
        sedutil-rs --version
@@ -29,12 +34,29 @@ enum Action {
         serial: String,
         compat_rw_session: bool,
     },
+    InspectLocking {
+        index: u32,
+        serial: String,
+        compat_rw_session: bool,
+        range: Option<u16>,
+    },
+    Diagnose {
+        index: u32,
+        serial: String,
+        kind: DiagnosticKind,
+    },
     SetLr0 {
         index: u32,
         serial: String,
         locked: bool,
         manage_mount: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagnosticKind {
+    ProvisionCheck,
+    PsidRevertDryRun,
 }
 
 fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
@@ -44,6 +66,48 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
         [flag] if flag == "--version" || flag == "-V" => Ok(Action::Version),
         [cmd, flag, device] if cmd == "inspect" && flag == "--json" => {
             Ok(Action::Inspect(disk_index(device)?))
+        }
+        [cmd, serial_flag, serial, json, device]
+            if cmd == "provision-check" && serial_flag == "--serial" && json == "--json" =>
+        {
+            Ok(Action::Diagnose {
+                index: disk_index(device)?,
+                serial: disk_serial(serial)?,
+                kind: DiagnosticKind::ProvisionCheck,
+            })
+        }
+        [cmd, dry_run, serial_flag, serial, json, device]
+            if cmd == "psid-revert"
+                && dry_run == "--dry-run"
+                && serial_flag == "--serial"
+                && json == "--json" =>
+        {
+            Ok(Action::Diagnose {
+                index: disk_index(device)?,
+                serial: disk_serial(serial)?,
+                kind: DiagnosticKind::PsidRevertDryRun,
+            })
+        }
+        [
+            cmd,
+            profile,
+            serial_flag,
+            serial,
+            json,
+            device,
+            options @ ..,
+        ] if cmd == "inspect-locking"
+            && profile == "--legacy-scsi-salt"
+            && serial_flag == "--serial"
+            && json == "--json" =>
+        {
+            let (range, compat_rw_session) = locking_options(options)?;
+            Ok(Action::InspectLocking {
+                index: disk_index(device)?,
+                serial: disk_serial(serial)?,
+                compat_rw_session,
+                range,
+            })
         }
         [
             cmd,
@@ -63,17 +127,8 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
                     || (cmd == "lock-lr0" && flag == "--auto-unmount")
                     || (cmd == "unlock-lr0" && flag == "--auto-mount"))) =>
         {
-            let serial = serial
-                .to_str()
-                .filter(|s| {
-                    !s.is_empty()
-                        && s.len() <= 256
-                        && s.trim() == *s
-                        && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
-                })
-                .ok_or("expected a nonempty printable disk serial number")?;
+            let serial = disk_serial(serial)?;
             let index = disk_index(device)?;
-            let serial = serial.to_owned();
             if cmd == "inspect-lr0" {
                 Ok(Action::InspectLr0 {
                     index,
@@ -91,6 +146,39 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
         }
         _ => Err("unsupported arguments (see --help)"),
     }
+}
+
+fn locking_options(options: &[OsString]) -> Result<(Option<u16>, bool), &'static str> {
+    let (value, compat) = match options {
+        [] => return Ok((None, false)),
+        [flag] if flag == "--compat-rw-session" => return Ok((None, true)),
+        [range, number] if range == "--range" => (number, false),
+        [range, number, compat] | [compat, range, number]
+            if range == "--range" && compat == "--compat-rw-session" =>
+        {
+            (number, true)
+        }
+        _ => return Err("unsupported inspect-locking options (see --help)"),
+    };
+    let index = value
+        .to_str()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .ok_or("expected --range as a decimal integer from 0 to 65535")?;
+    Ok((Some(index), compat))
+}
+
+fn disk_serial(serial: &OsStr) -> Result<String, &'static str> {
+    serial
+        .to_str()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 256
+                && s.trim() == *s
+                && s.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+        })
+        .map(str::to_owned)
+        .ok_or("expected a nonempty printable disk serial number")
 }
 
 fn disk_index(device: &OsStr) -> Result<u32, &'static str> {
@@ -128,6 +216,32 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             writeln!(out)?;
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
+        Action::InspectLocking {
+            index,
+            serial,
+            compat_rw_session,
+            range,
+        } => {
+            let report = windows::inspect_locking(
+                format!("{DEVICE_PREFIX}{index}"),
+                &serial,
+                compat_rw_session,
+                range,
+            )?;
+            serde_json::to_writer_pretty(&mut out, &report)?;
+            writeln!(out)?;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Action::Diagnose {
+            index,
+            serial,
+            kind,
+        } => {
+            let report = windows::diagnose(format!("{DEVICE_PREFIX}{index}"), &serial, kind)?;
+            serde_json::to_writer_pretty(&mut out, &report)?;
+            writeln!(out)?;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
         Action::SetLr0 {
             index,
             serial,
@@ -144,7 +258,11 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             writeln!(out)?;
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
-        Action::Inspect(_) | Action::InspectLr0 { .. } | Action::SetLr0 { .. } => {
+        Action::Inspect(_)
+        | Action::InspectLr0 { .. }
+        | Action::InspectLocking { .. }
+        | Action::Diagnose { .. }
+        | Action::SetLr0 { .. } => {
             return Err("USB/SCSI inspection requires Windows x64".into());
         }
     }
@@ -170,6 +288,80 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cli(args: &[&str]) -> Result<Action, &'static str> {
+        parse_args(&args.iter().map(OsString::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn alpha7_diagnostics_require_an_explicit_disk_and_serial() {
+        for (command, kind) in [
+            (&["provision-check"][..], DiagnosticKind::ProvisionCheck),
+            (
+                &["psid-revert", "--dry-run"][..],
+                DiagnosticKind::PsidRevertDryRun,
+            ),
+        ] {
+            let mut args = command.to_vec();
+            args.extend(["--serial", "T7-123", "--json", r"\\.\PhysicalDrive23"]);
+            assert_eq!(
+                cli(&args),
+                Ok(Action::Diagnose {
+                    index: 23,
+                    serial: "T7-123".into(),
+                    kind,
+                }),
+            );
+            *args.last_mut().unwrap() = "D:";
+            assert!(cli(&args).is_err());
+            *args.last_mut().unwrap() = r"\\.\PhysicalDrive23";
+            args[command.len() + 1] = " ";
+            assert!(cli(&args).is_err());
+        }
+    }
+
+    #[test]
+    fn inspect_locking_accepts_one_range_selector_and_session_flag() {
+        let prefix = [
+            "inspect-locking",
+            "--legacy-scsi-salt",
+            "--serial",
+            "T7-123",
+            "--json",
+            r"\\.\PhysicalDrive23",
+        ];
+        assert_eq!(
+            cli(&prefix),
+            Ok(Action::InspectLocking {
+                index: 23,
+                serial: "T7-123".into(),
+                compat_rw_session: false,
+                range: None,
+            }),
+        );
+        for suffix in [
+            ["--range", "1", "--compat-rw-session"],
+            ["--compat-rw-session", "--range", "1"],
+        ] {
+            assert_eq!(
+                cli(&[prefix.as_slice(), &suffix].concat()),
+                Ok(Action::InspectLocking {
+                    index: 23,
+                    serial: "T7-123".into(),
+                    compat_rw_session: true,
+                    range: Some(1),
+                }),
+            );
+        }
+        for suffix in [
+            &["--range", "1", "--range", "2"][..],
+            &["--range", "65536"][..],
+            &["--range", "+1"][..],
+            &["--auto-unmount"][..],
+        ] {
+            assert!(cli(&[prefix.as_slice(), suffix].concat()).is_err());
+        }
+    }
 
     fn inspect_args(path: &str) -> Vec<OsString> {
         ["inspect", "--json", path]

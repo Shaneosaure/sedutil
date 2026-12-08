@@ -1,6 +1,6 @@
 [package]
 name = "sedutil-rs"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 edition = "2024"
 rust-version = "1.99"
 license = "GPL-3.0-or-later"
@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 hmac = { version = "0.13", features = ["zeroize"] }
 pbkdf2 = "0.13"
 sha1 = { version = "0.11", features = ["zeroize"] }
