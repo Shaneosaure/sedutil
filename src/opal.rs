@@ -13,6 +13,8 @@ use serde::Serialize;
 use sha1::Sha1;
 use zeroize::Zeroizing;
 
+use crate::Lr0Operation;
+
 pub(super) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SM: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0xff];
@@ -165,28 +167,48 @@ pub(super) fn set_lr0(
     transport: &mut impl Transport,
     com_id: u16,
     host: u32,
-    locked: bool,
+    operation: Lr0Operation,
     password: Zeroizing<String>,
     salt: &[u8; 20],
 ) -> Result<SetLr0Result> {
-    let operation = if locked { "lock" } else { "unlock" };
     let session = open_session(transport, com_id, host, true, password, salt)?;
     let before = match read_range(transport, com_id, session, 0)? {
         Ok(before) => before,
         Err(error) => return finish(transport, com_id, session, Err(error)),
     };
-    if locked && !(before.read_lock_enabled && before.write_lock_enabled) {
-        let error = "lock-lr0 requires both LR0 locking-enable flags to be set";
-        return finish(transport, com_id, session, Err(error.into()));
-    }
-    let expected = LockingRange {
-        read_locked: locked,
-        write_locked: locked,
-        ..before
+    let (expected, columns, value, operation) = match operation {
+        Lr0Operation::EnableLocking => {
+            if before.read_locked || before.write_locked {
+                let error = "enable-lr0-locking requires LR0 to be unlocked";
+                return finish(transport, com_id, session, Err(error.into()));
+            }
+            let expected = LockingRange {
+                read_lock_enabled: true,
+                write_lock_enabled: true,
+                ..before
+            };
+            (expected, [5, 6], true, "LR0 locking activation")
+        }
+        Lr0Operation::Lock | Lr0Operation::Unlock => {
+            let locked = operation == Lr0Operation::Lock;
+            if locked {
+                if !(before.read_lock_enabled && before.write_lock_enabled) {
+                    let error = "lock-lr0 requires both LR0 locking-enable flags to be set. Run enable-lr0-locking while LR0 is unlocked";
+                    return finish(transport, com_id, session, Err(error.into()));
+                }
+                if let Err(error) = transport.prepare_lock() {
+                    return finish(transport, com_id, session, Err(error));
+                }
+            }
+            let expected = LockingRange {
+                read_locked: locked,
+                write_locked: locked,
+                ..before
+            };
+            let operation = if locked { "lock" } else { "unlock" };
+            (expected, [7, 8], locked, operation)
+        }
     };
-    if locked && let Err(error) = transport.prepare_lock() {
-        return finish(transport, com_id, session, Err(error));
-    }
     if before == expected {
         let result = SetLr0Result {
             changed: false,
@@ -196,7 +218,7 @@ pub(super) fn set_lr0(
         return finish(transport, com_id, session, Ok(result));
     }
 
-    let request = set_lr0_request(com_id, session, locked);
+    let request = set_lr0_request(com_id, session, columns, value);
     let set = session_call(
         transport,
         com_id,
@@ -396,14 +418,18 @@ fn get_columns(
     frame(com_id, session, &args)
 }
 
-fn set_lr0_request(com_id: u16, session: Session, locked: bool) -> Zeroizing<[u8; OUT_LEN]> {
+fn set_lr0_request(
+    com_id: u16,
+    session: Session,
+    [read, write]: [u8; 2],
+    value: bool,
+) -> Zeroizing<[u8; OUT_LEN]> {
     let mut args = Vec::new();
     call(&mut args, LR0, SET);
-    // Object.Set only updates ReadLocked (7) and WriteLocked (8).
-    let bit = u8::from(locked);
+    let bit = u8::from(value);
     args.extend_from_slice(&[
-        LIST, NAME, 1, LIST, NAME, 7, bit, END_NAME, NAME, 8, bit, END_NAME, END_LIST, END_NAME,
-        END_LIST,
+        LIST, NAME, 1, LIST, NAME, read, bit, END_NAME, NAME, write, bit, END_NAME, END_LIST,
+        END_NAME, END_LIST,
     ]);
     args.extend_from_slice(&STATUS_TRAILER);
     frame(com_id, session, &args)
@@ -708,10 +734,13 @@ mod tests {
     }
 
     fn lr0_reply() -> Vec<u8> {
-        lr0_reply_with_flags(1, 1, 0)
+        lr0_reply_with_flags([1, 1], [1, 0])
     }
 
-    fn lr0_reply_with_flags(read_enabled: u8, read_locked: u8, write_locked: u8) -> Vec<u8> {
+    fn lr0_reply_with_flags(
+        [read_enabled, write_enabled]: [u8; 2],
+        [read_locked, write_locked]: [u8; 2],
+    ) -> Vec<u8> {
         let payload = [
             0xf0,
             0xf0,
@@ -734,7 +763,7 @@ mod tests {
             0xf3,
             0xf2,
             6,
-            1,
+            write_enabled,
             0xf3,
             0xf2,
             7,
@@ -828,7 +857,7 @@ mod tests {
                 sync_reply(HOST as u8),
                 max_ranges_reply(&[1]),
                 lr0_reply(),
-                lr0_reply_with_flags(0, 0, 1),
+                lr0_reply_with_flags([0, 1], [0, 1]),
                 frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
             ]
             .into(),
@@ -1095,13 +1124,13 @@ mod tests {
             sim,
             COM_ID,
             HOST,
-            false,
+            Lr0Operation::Unlock,
             Zeroizing::new("password".into()),
             &SALT,
         )
     }
 
-    fn unlock_reply() -> Vec<u8> {
+    fn set_reply() -> Vec<u8> {
         frame(
             COM_ID,
             SESSION,
@@ -1111,7 +1140,92 @@ mod tests {
     }
 
     fn unlocked_lr0_reply() -> Vec<u8> {
-        lr0_reply_with_flags(1, 0, 0)
+        lr0_reply_with_flags([1, 1], [0, 0])
+    }
+
+    #[test]
+    fn enables_only_the_two_lr0_locking_flags_and_reads_them_back() {
+        let mut sim = Sim {
+            received: [
+                sync_reply(105),
+                lr0_reply_with_flags([0, 0], [0, 0]),
+                set_reply(),
+                unlocked_lr0_reply(),
+                frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let result = set_lr0(
+            &mut sim,
+            COM_ID,
+            HOST,
+            Lr0Operation::EnableLocking,
+            Zeroizing::new("password".into()),
+            &SALT,
+        )
+        .unwrap();
+        assert!(result.changed);
+        assert_eq!(
+            result.lr0,
+            LockingRange {
+                read_lock_enabled: true,
+                write_lock_enabled: true,
+                ..result.lr0_before
+            }
+        );
+        assert_eq!(sim.sent.len(), 5);
+        let set = packet_payload(&sim.sent[2], COM_ID, SESSION).unwrap();
+        let hex: String = set.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "f8a80000080200000001a80000000600000017f0f201f0f20501f3f20601f3f1f3f1f9f0000000f1"
+        );
+        assert_eq!(sim.sent[1], sim.sent[3]);
+        assert_eq!(
+            packet_payload(&sim.sent[4], COM_ID, SESSION).unwrap(),
+            &[END_SESSION]
+        );
+    }
+
+    #[test]
+    fn enable_locking_skips_set_when_already_enabled_or_locked() {
+        for (initial, locked) in [(unlocked_lr0_reply(), false), (lr0_reply(), true)] {
+            let mut sim = Sim {
+                received: [
+                    sync_reply(105),
+                    initial,
+                    frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let result = set_lr0(
+                &mut sim,
+                COM_ID,
+                HOST,
+                Lr0Operation::EnableLocking,
+                Zeroizing::new("password".into()),
+                &SALT,
+            );
+            if locked {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("LR0 to be unlocked")
+                );
+            } else {
+                let result = result.unwrap();
+                assert!(!result.changed);
+                assert_eq!(result.lr0_before, result.lr0);
+            }
+            assert_eq!(sim.sent.len(), 3);
+            assert_eq!(
+                packet_payload(&sim.sent[2], COM_ID, SESSION).unwrap(),
+                &[END_SESSION]
+            );
+        }
     }
 
     #[test]
@@ -1119,8 +1233,8 @@ mod tests {
         let mut sim = Sim {
             received: [
                 sync_reply(105),
-                lr0_reply_with_flags(1, 1, 1),
-                unlock_reply(),
+                lr0_reply_with_flags([1, 1], [1, 1]),
+                set_reply(),
                 unlocked_lr0_reply(),
                 frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
             ]
@@ -1153,8 +1267,8 @@ mod tests {
             received: [
                 sync_reply(105),
                 unlocked_lr0_reply(),
-                unlock_reply(),
-                lr0_reply_with_flags(1, 1, 1),
+                set_reply(),
+                lr0_reply_with_flags([1, 1], [1, 1]),
                 frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
             ]
             .into(),
@@ -1165,7 +1279,7 @@ mod tests {
             &mut sim,
             COM_ID,
             HOST,
-            true,
+            Lr0Operation::Lock,
             Zeroizing::new("password".into()),
             &SALT,
         )
@@ -1190,11 +1304,11 @@ mod tests {
     #[test]
     fn lock_skips_set_when_already_locked_or_when_a_precondition_fails() {
         for (offline, lr0, error) in [
-            (true, lr0_reply_with_flags(1, 1, 1), None),
+            (true, lr0_reply_with_flags([1, 1], [1, 1]), None),
             (false, unlocked_lr0_reply(), Some("simulated disk online")),
             (
                 true,
-                lr0_reply_with_flags(0, 0, 0),
+                lr0_reply_with_flags([0, 1], [0, 0]),
                 Some("locking-enable flags"),
             ),
         ] {
@@ -1212,7 +1326,7 @@ mod tests {
                 &mut sim,
                 COM_ID,
                 HOST,
-                true,
+                Lr0Operation::Lock,
                 Zeroizing::new("password".into()),
                 &SALT,
             );
@@ -1295,12 +1409,12 @@ mod tests {
 
     #[test]
     fn unlock_fails_when_readback_still_reports_a_lock_or_changed_policy() {
-        for readback in [lr0_reply(), lr0_reply_with_flags(0, 0, 0)] {
+        for readback in [lr0_reply(), lr0_reply_with_flags([0, 1], [0, 0])] {
             let mut sim = Sim {
                 received: [
                     sync_reply(105),
                     lr0_reply(),
-                    unlock_reply(),
+                    set_reply(),
                     readback,
                     frame(COM_ID, SESSION, &[END_SESSION]).to_vec(),
                 ]
@@ -1323,7 +1437,7 @@ mod tests {
             received: [
                 sync_reply(105),
                 lr0_reply(),
-                unlock_reply(),
+                set_reply(),
                 unlocked_lr0_reply(),
             ]
             .into(),

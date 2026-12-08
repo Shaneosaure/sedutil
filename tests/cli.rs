@@ -12,6 +12,7 @@ fn version_and_help_work_without_a_device() {
     assert!(help.contains("inspect-locking --legacy-scsi-salt"));
     assert!(help.contains("provision-check --serial"));
     assert!(help.contains("psid-revert --dry-run"));
+    assert!(help.contains("enable-lr0-locking --legacy-scsi-salt"));
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert!(version.status.success());
     assert_eq!(

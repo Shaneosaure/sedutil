@@ -15,7 +15,7 @@ use sedutil_rs::{
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::{DiagnosticKind, diagnostics, opal};
+use crate::{DiagnosticKind, Lr0Operation, diagnostics, opal};
 use windows_sys::Win32::{
     Storage::{
         FileSystem::{BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE},
@@ -222,7 +222,7 @@ pub fn inspect_locking(
 pub fn set_lr0(
     path: String,
     expected_serial: &str,
-    locked: bool,
+    operation: Lr0Operation,
     manage_mount: bool,
 ) -> Result<SetLr0Report> {
     let Admin1Target {
@@ -231,27 +231,26 @@ pub fn set_lr0(
         com_id,
         salt,
     } = admin1_target(path, expected_serial)?;
-    disk.auto_unmount = locked && manage_mount;
-    if locked && !disk.auto_unmount {
+    disk.auto_unmount = operation == Lr0Operation::Lock && manage_mount;
+    if operation == Lr0Operation::Lock && !disk.auto_unmount {
         disk.require_offline()?;
     }
-    let action = if disk.auto_unmount {
-        "Take disk offline and lock LR0"
-    } else if locked {
-        "Lock LR0"
-    } else {
-        "Unlock LR0"
+    let action = match operation {
+        Lr0Operation::EnableLocking => "Enable read and write locking for LR0",
+        Lr0Operation::Lock if disk.auto_unmount => "Take disk offline and lock LR0",
+        Lr0Operation::Lock => "Lock LR0",
+        Lr0Operation::Unlock => "Unlock LR0",
     };
     let password = prompt_admin1(action, &inspection.device, expected_serial)?;
     let transition = opal::set_lr0(
         &mut disk,
         com_id,
         std::process::id(),
-        locked,
+        operation,
         password,
         &salt,
     )?;
-    if !locked && manage_mount {
+    if operation == Lr0Operation::Unlock && manage_mount {
         disk.mount().map_err(|e| format!(
             "LR0 unlock verified, but Windows mount preparation failed: {e}. Check Windows disk state"
         ))?;
