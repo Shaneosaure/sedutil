@@ -1,5 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod discovery;
 pub mod inquiry;
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod diagnostics;
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod opal;
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod windows;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticKind {
+    ProvisionCheck,
+    PsidRevertDryRun,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lr0Operation {
+    EnableLocking,
+    Lock,
+    Unlock,
+}

@@ -2,20 +2,23 @@
 #![allow(unsafe_code)]
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::path::PathBuf;
 use std::ptr::{from_mut, from_ref, null, null_mut};
 
-use sedutil_rs::{
+use crate::{
+    DiagnosticKind, Lr0Operation, diagnostics,
     discovery::Discovery,
     inquiry::{Inquiry, STANDARD_INQUIRY_LEN},
+    opal,
 };
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::{DiagnosticKind, Lr0Operation, diagnostics, opal};
 use windows_sys::Win32::{
     Storage::{
         FileSystem::{BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE},
@@ -36,7 +39,37 @@ use windows_sys::Win32::{
     },
 };
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+mod inventory;
+pub use crate::diagnostics::Diagnostic;
+pub use crate::opal::{IndexedRange, LockingInspection, LockingRange, SetLr0Result};
+pub use inventory::{
+    DiskInfo, DiskNotifications, Inventory, ProbeStatus, inspect_disk, list_disks, watch_disks,
+};
+
+pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskAddress {
+    number: u32,
+    interface: Option<OsString>,
+}
+
+impl DiskAddress {
+    pub fn physical(number: u32) -> Self {
+        Self {
+            number,
+            interface: None,
+        }
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+
+    pub fn physical_path(&self) -> String {
+        format!(r"\\.\PhysicalDrive{}", self.number)
+    }
+}
 
 const INQUIRY: [u8; 6] = [0x12, 0, 0, 0, STANDARD_INQUIRY_LEN as u8, 0];
 // SECURITY PROTOCOL IN: TCG protocol 1, Discovery ComID 1, INC_512, four blocks.
@@ -66,17 +99,39 @@ struct PassThrough {
     sense: [u8; SENSE_CAPACITY],
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct Report {
     schema_version: u8,
     device: String,
     bus: &'static str,
-    vendor_id: String,
-    product_id: String,
-    firmware_revision: String,
-    serial_number: Option<String>,
+    pub vendor_id: String,
+    pub product_id: String,
+    pub firmware_revision: String,
+    pub serial_number: Option<String>,
     legacy_scsi_salt_hex: String,
-    discovery: Discovery,
+    pub discovery: Discovery,
+}
+
+impl Report {
+    pub fn admin1_available(&self) -> bool {
+        self.admin1_com_id().is_ok()
+    }
+
+    fn admin1_com_id(&self) -> Result<u16> {
+        let discovery = &self.discovery;
+        if !discovery.tper.as_ref().is_some_and(|tper| tper.sync)
+            || !discovery
+                .locking
+                .as_ref()
+                .is_some_and(|locking| locking.locking_supported && locking.locking_enabled)
+        {
+            return Err(
+                "the drive does not advertise synchronous Opal locking with an active Locking SP"
+                    .into(),
+            );
+        }
+        diagnostics::opal_com_id(discovery).ok_or_else(|| "missing or invalid Opal v2 ComID".into())
+    }
 }
 
 struct Disk {
@@ -91,8 +146,8 @@ pub struct AuthenticatedReport {
     inspection: Report,
     authority: &'static str,
     credential_profile: &'static str,
-    session_mode: &'static str,
-    lr0: opal::LockingRange,
+    pub session_mode: &'static str,
+    pub lr0: LockingRange,
 }
 
 #[derive(Serialize)]
@@ -101,9 +156,9 @@ pub struct LockingReport {
     inspection: Report,
     authority: &'static str,
     credential_profile: &'static str,
-    session_mode: &'static str,
+    pub session_mode: &'static str,
     #[serde(flatten)]
-    locking: opal::LockingInspection,
+    pub locking: LockingInspection,
 }
 
 #[derive(Serialize)]
@@ -111,7 +166,7 @@ pub struct DiagnosticReport {
     #[serde(flatten)]
     inspection: Report,
     #[serde(flatten)]
-    diagnostic: diagnostics::Diagnostic,
+    pub diagnostic: Diagnostic,
 }
 
 #[derive(Serialize)]
@@ -123,7 +178,7 @@ pub struct SetLr0Report {
     credential_profile: &'static str,
     session_mode: &'static str,
     #[serde(flatten)]
-    transition: opal::SetLr0Result,
+    pub transition: SetLr0Result,
 }
 
 struct Admin1Target {
@@ -133,17 +188,17 @@ struct Admin1Target {
     salt: [u8; 20],
 }
 
-pub fn inspect(path: String) -> Result<Report> {
-    let (_, report, _) = probe(path)?;
+pub fn inspect(address: &DiskAddress) -> Result<Report> {
+    let (_, report, _) = probe(address)?;
     Ok(report)
 }
 
 pub fn diagnose(
-    path: String,
+    address: &DiskAddress,
     expected_serial: &str,
     kind: DiagnosticKind,
 ) -> Result<DiagnosticReport> {
-    let (_, inspection, _) = verified_probe(path, expected_serial)?;
+    let (_, inspection, _) = verified_probe(address, expected_serial)?;
     let diagnostic = diagnostics::evaluate(&inspection.discovery, kind);
     Ok(DiagnosticReport {
         inspection,
@@ -152,17 +207,18 @@ pub fn diagnose(
 }
 
 pub fn inspect_lr0(
-    path: String,
+    address: &DiskAddress,
     expected_serial: &str,
     compat_rw_session: bool,
+    get_password: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<AuthenticatedReport> {
     let Admin1Target {
         mut disk,
         inspection,
         com_id,
         salt,
-    } = admin1_target(path, expected_serial)?;
-    let password = prompt_admin1("Read LR0", &inspection.device, expected_serial)?;
+    } = admin1_target(address, expected_serial)?;
+    let password = get_password()?;
     let lr0 = opal::read_lr0(
         &mut disk,
         com_id,
@@ -185,18 +241,19 @@ pub fn inspect_lr0(
 }
 
 pub fn inspect_locking(
-    path: String,
+    address: &DiskAddress,
     expected_serial: &str,
     compat_rw_session: bool,
     range: Option<u16>,
+    get_password: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<LockingReport> {
     let Admin1Target {
         mut disk,
         inspection,
         com_id,
         salt,
-    } = admin1_target(path, expected_serial)?;
-    let password = prompt_admin1("Read locking ranges", &inspection.device, expected_serial)?;
+    } = admin1_target(address, expected_serial)?;
+    let password = get_password()?;
     let locking = opal::read_locking(
         &mut disk,
         com_id,
@@ -220,28 +277,23 @@ pub fn inspect_locking(
 }
 
 pub fn set_lr0(
-    path: String,
+    address: &DiskAddress,
     expected_serial: &str,
     operation: Lr0Operation,
     manage_mount: bool,
+    get_password: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<SetLr0Report> {
     let Admin1Target {
         mut disk,
         inspection,
         com_id,
         salt,
-    } = admin1_target(path, expected_serial)?;
+    } = admin1_target(address, expected_serial)?;
     disk.auto_unmount = operation == Lr0Operation::Lock && manage_mount;
     if operation == Lr0Operation::Lock && !disk.auto_unmount {
         disk.require_offline()?;
     }
-    let action = match operation {
-        Lr0Operation::EnableLocking => "Enable read and write locking for LR0",
-        Lr0Operation::Lock if disk.auto_unmount => "Take disk offline and lock LR0",
-        Lr0Operation::Lock => "Lock LR0",
-        Lr0Operation::Unlock => "Unlock LR0",
-    };
-    let password = prompt_admin1(action, &inspection.device, expected_serial)?;
+    let password = get_password()?;
     let transition = opal::set_lr0(
         &mut disk,
         com_id,
@@ -266,21 +318,9 @@ pub fn set_lr0(
     })
 }
 
-fn admin1_target(path: String, expected_serial: &str) -> Result<Admin1Target> {
-    let (disk, inspection, salt) = verified_probe(path, expected_serial)?;
-    let discovery = &inspection.discovery;
-    if !discovery.tper.as_ref().is_some_and(|tper| tper.sync)
-        || !discovery
-            .locking
-            .as_ref()
-            .is_some_and(|locking| locking.locking_supported && locking.locking_enabled)
-    {
-        return Err(
-            "the drive does not advertise synchronous Opal locking with an active Locking SP"
-                .into(),
-        );
-    }
-    let com_id = diagnostics::opal_com_id(discovery).ok_or("missing or invalid Opal v2 ComID")?;
+fn admin1_target(address: &DiskAddress, expected_serial: &str) -> Result<Admin1Target> {
+    let (disk, inspection, salt) = verified_probe(address, expected_serial)?;
+    let com_id = inspection.admin1_com_id()?;
     Ok(Admin1Target {
         disk,
         inspection,
@@ -289,27 +329,33 @@ fn admin1_target(path: String, expected_serial: &str) -> Result<Admin1Target> {
     })
 }
 
-fn verified_probe(path: String, expected_serial: &str) -> Result<(Disk, Report, [u8; 20])> {
-    let target = probe(path)?;
+fn verified_probe(
+    address: &DiskAddress,
+    expected_serial: &str,
+) -> Result<(Disk, Report, [u8; 20])> {
+    let target = probe(address)?;
     if target.1.serial_number.as_deref() != Some(expected_serial) {
         return Err("disk serial does not match the selected device".into());
     }
     Ok(target)
 }
 
-fn prompt_admin1(action: &str, device: &str, serial: &str) -> Result<Zeroizing<String>> {
-    let prompt = format!("{action}. Admin1 password for {device} (serial {serial}): ");
-    Ok(Zeroizing::new(rpassword::prompt_password(prompt)?))
-}
-
-fn probe(path: String) -> Result<(Disk, Report, [u8; 20])> {
+fn probe(address: &DiskAddress) -> Result<(Disk, Report, [u8; 20])> {
+    let path = address.physical_path();
+    let open_path = address
+        .interface
+        .as_ref()
+        .map_or_else(|| PathBuf::from(&path), PathBuf::from);
     // The SCSI pass-through IOCTL requires read/write access to the handle.
     let device = OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(&path)
+        .open(&open_path)
         .map_err(|e| format!("opening {path}: {e}"))?;
+    if address.interface.is_some() && inventory::disk_number(&device)? != address.number {
+        return Err("disk number changed since enumeration; refresh the disk list".into());
+    }
 
     let descriptor = storage_property(&device, StorageDeviceProperty, "device descriptor")?;
     let bus = read_u32(&descriptor, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType))?;
@@ -401,23 +447,27 @@ fn read_u32(data: &[u8], offset: usize) -> Result<u32> {
 }
 
 fn serial_number(descriptor: &[u8]) -> Result<Option<String>> {
-    let offset = read_u32(
+    descriptor_string(
         descriptor,
         offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset),
-    )? as usize;
+    )
+}
+
+fn descriptor_string(descriptor: &[u8], offset_field: usize) -> Result<Option<String>> {
+    let offset = read_u32(descriptor, offset_field)? as usize;
     if offset == 0 {
         return Ok(None);
     }
     let field = descriptor
         .get(offset..)
         .filter(|_| offset >= offset_of!(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties))
-        .ok_or("invalid Windows storage serial number offset")?;
+        .ok_or("invalid Windows storage descriptor string offset")?;
     let end = field
         .iter()
         .position(|&byte| byte == 0)
-        .ok_or("unterminated Windows storage serial number")?;
-    let serial = String::from_utf8_lossy(&field[..end]).trim().to_owned();
-    Ok((!serial.is_empty()).then_some(serial))
+        .ok_or("unterminated Windows storage descriptor string")?;
+    let value = String::from_utf8_lossy(&field[..end]).trim().to_owned();
+    Ok((!value.is_empty()).then_some(value))
 }
 
 #[derive(Clone, Copy)]
@@ -440,41 +490,41 @@ fn receive(device: &File, command: ReadCommand, alignment: usize) -> Result<Vec<
     transfer(device, name, cdb, length, alignment, None)
 }
 
-impl Disk {
-    fn is_offline(&self) -> Result<bool> {
-        const ATTRIBUTES_SIZE: u32 = size_of::<GET_DISK_ATTRIBUTES>() as u32;
-        let mut attributes = GET_DISK_ATTRIBUTES::default();
-        let mut returned = 0;
-        // SAFETY: the handle and writable output pointers remain valid during the
-        // synchronous call. This IOCTL takes no input buffer.
-        let ok = unsafe {
-            DeviceIoControl(
-                self.device.as_raw_handle(),
-                IOCTL_DISK_GET_DISK_ATTRIBUTES,
-                null(),
-                0,
-                from_mut(&mut attributes).cast(),
-                ATTRIBUTES_SIZE,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            return Err(format!("cannot verify Windows disk offline state: {error}").into());
-        }
-        parse_offline_attributes(attributes, returned)
+fn disk_is_offline(device: &File) -> Result<bool> {
+    const ATTRIBUTES_SIZE: u32 = size_of::<GET_DISK_ATTRIBUTES>() as u32;
+    let mut attributes = GET_DISK_ATTRIBUTES::default();
+    let mut returned = 0;
+    // SAFETY: the handle and writable output pointers remain valid during the
+    // synchronous call. This IOCTL takes no input buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            device.as_raw_handle(),
+            IOCTL_DISK_GET_DISK_ATTRIBUTES,
+            null(),
+            0,
+            from_mut(&mut attributes).cast(),
+            ATTRIBUTES_SIZE,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return Err(format!("cannot verify Windows disk offline state: {error}").into());
     }
+    parse_offline_attributes(attributes, returned)
+}
 
+impl Disk {
     fn require_offline(&self) -> Result<()> {
-        if !self.is_offline()? {
+        if !disk_is_offline(&self.device)? {
             return Err("lock-lr0 requires the target disk to be offline in Windows".into());
         }
         Ok(())
     }
 
     fn set_offline(&self, offline: bool) -> Result<()> {
-        if self.is_offline()? == offline {
+        if disk_is_offline(&self.device)? == offline {
             return Ok(());
         }
         let attributes = SET_DISK_ATTRIBUTES {
@@ -485,7 +535,7 @@ impl Disk {
         };
         self.disk_control(IOCTL_DISK_SET_DISK_ATTRIBUTES, Some(&attributes))
             .map_err(|e| format!("changing Windows disk offline state: {e}"))?;
-        if self.is_offline()? != offline {
+        if disk_is_offline(&self.device)? != offline {
             return Err("Windows did not confirm the requested disk offline state".into());
         }
         Ok(())

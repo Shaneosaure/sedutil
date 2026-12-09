@@ -58,33 +58,33 @@ struct Session {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(super) struct LockingRange {
-    range_start: u64,
-    range_length: u64,
-    read_lock_enabled: bool,
-    write_lock_enabled: bool,
-    read_locked: bool,
-    write_locked: bool,
+pub struct LockingRange {
+    pub range_start: u64,
+    pub range_length: u64,
+    pub read_lock_enabled: bool,
+    pub write_lock_enabled: bool,
+    pub read_locked: bool,
+    pub write_locked: bool,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct SetLr0Result {
-    changed: bool,
-    lr0_before: LockingRange,
-    lr0: LockingRange,
+pub struct SetLr0Result {
+    pub changed: bool,
+    pub lr0_before: LockingRange,
+    pub lr0: LockingRange,
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct LockingInspection {
-    max_ranges: u16,
-    ranges: Vec<IndexedRange>,
+pub struct LockingInspection {
+    pub max_ranges: u16,
+    pub ranges: Vec<IndexedRange>,
 }
 
 #[derive(Debug, Serialize)]
-struct IndexedRange {
-    index: u16,
+pub struct IndexedRange {
+    pub index: u16,
     #[serde(flatten)]
-    state: LockingRange,
+    pub state: LockingRange,
 }
 
 pub(super) fn read_lr0(

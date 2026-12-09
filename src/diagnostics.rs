@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![forbid(unsafe_code)]
 
-use sedutil_rs::discovery::Discovery;
 use serde::Serialize;
 
 use crate::DiagnosticKind;
+use crate::discovery::Discovery;
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "operation", rename_all = "kebab-case")]
-pub(super) enum Diagnostic {
+pub enum Diagnostic {
     ProvisionCheck {
         discovery_checks_pass: bool,
         blockers: Vec<&'static str>,
@@ -88,7 +88,7 @@ pub(super) fn evaluate(discovery: &Discovery, kind: DiagnosticKind) -> Diagnosti
 
 #[cfg(test)]
 mod tests {
-    use sedutil_rs::discovery::BlockSid;
+    use crate::discovery::BlockSid;
 
     use super::*;
 

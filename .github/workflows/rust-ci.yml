@@ -31,18 +31,19 @@ jobs:
 
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked --all-targets
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-targets
 
-      - name: Build and package the Windows x64 CLI
+      - name: Build and package the Windows x64 CLI and GUI
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $target = 'x86_64-pc-windows-msvc'
-          cargo build --locked --release --target $target
+          cargo build --locked --workspace --release --target $target
           $exe = "./target/$target/release/sedutil-rs.exe"
+          $gui = "./target/$target/release/sedutil-gui.exe"
           $version = & $exe --version
           & $exe --help
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne ($version -replace '^sedutil-rs ', 'sedutil-rs-v')) {
@@ -52,7 +53,23 @@ jobs:
           $package = Join-Path $env:RUNNER_TEMP 'sedutil-package'
           $dist = Join-Path $env:RUNNER_TEMP 'sedutil-dist'
           New-Item -ItemType Directory -Path $package, $dist | Out-Null
-          Copy-Item -Path $exe, 'LICENSE.txt', 'README.md' -Destination $package
+          Copy-Item -Path $exe, $gui, 'LICENSE.txt', 'README.md' -Destination $package
+          $metadata = cargo metadata --locked --format-version 1 --filter-platform $target | ConvertFrom-Json
+          $dependencies = $metadata.resolve.nodes.id
+          $notices = foreach ($dependency in $metadata.packages) {
+            if ($dependency.source -and $dependency.id -cin $dependencies) {
+              "$($dependency.name) $($dependency.version) ($($dependency.license))"
+              $source = Split-Path -Parent $dependency.manifest_path
+              Get-ChildItem -LiteralPath $source -File |
+                Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE)([-._].*)?$' |
+                ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }
+              if ($dependency.name -eq 'epaint_default_fonts') {
+                Get-ChildItem -LiteralPath "$source/fonts" -Filter '*.txt' -File |
+                  ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }
+              }
+            }
+          }
+          Set-Content -LiteralPath "$package/THIRD-PARTY-NOTICES.txt" -Value $notices -Encoding utf8
           $commit = git rev-parse HEAD
           if ($commit -ne $env:GITHUB_SHA) { throw 'Unexpected build commit' }
           Set-Content -LiteralPath "$package/BUILD-COMMIT.txt" -Value $commit -Encoding ascii
@@ -77,7 +94,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Scan both Cargo lockfiles with cargo-deny
+      - name: Audit the CLI, Windows GUI and fuzz dependencies
         shell: bash
         run: |
           version=0.20.2
@@ -90,6 +107,7 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP" "$package/cargo-deny"
           deny="$RUNNER_TEMP/$package/cargo-deny"
           "$deny" --locked check
+          "$deny" --locked --workspace --target x86_64-pc-windows-msvc check
           "$deny" --locked --manifest-path fuzz/Cargo.toml --config deny.toml check
 
   fuzz:
@@ -163,6 +181,7 @@ jobs:
         run: |
           archive="sedutil-rs-windows-x64-${BUILD_SHA:0:12}.zip"
           sha256sum -- "$archive" | cmp - SHA256SUMS.txt
+          unzip -tq "$archive" sedutil-rs.exe sedutil-gui.exe THIRD-PARTY-NOTICES.txt
 
   publish:
     name: Publish attested Windows prerelease
@@ -207,4 +226,4 @@ jobs:
           archive="sedutil-rs-windows-x64-${GITHUB_SHA:0:12}.zip"
           gh release create "$GITHUB_REF_NAME" "dist/$archive" dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
-            --notes 'Windows x64 USB/SCSI alpha. See README.md for supported operations and hardware validation.'
+            --notes 'Windows x64 USB/SCSI alpha with CLI and desktop GUI. See README.md for supported operations and hardware validation.'

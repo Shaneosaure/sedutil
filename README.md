@@ -1,6 +1,9 @@
-# sedutil-rs · Windows USB/SCSI alpha
+# SEDUtil · Windows USB/SCSI alpha
 
 [Download a Windows x64 prerelease](https://github.com/Shaneosaure/sedutil/releases).
+
+`sedutil-rs.exe` is the command-line interface. `sedutil-gui.exe` is the
+desktop interface for the same Rust engine.
 
 `sedutil-rs inspect --json` reads the identity and TCG Opal Discovery 0 data
 of an explicitly selected USB disk on Windows x64. It sends standard SCSI
@@ -35,6 +38,10 @@ implementation. The regression tests use public test inputs. The reference
 implementation is the C++ tag `sedutil-win-v0.1.0-rc.1` at
 `cbd3c5187b24e19ce9a4241e40ab2e55f902df6a`.
 
+The historical salt is shared by devices that return the same SCSI Vendor
+ID. Use this compatibility profile for drives provisioned with that
+derivation.
+
 The parser follows TCG Storage Architecture Core 2.01 §3.3.6 and reads the
 Opal V2 fields defined in the Opal SSC. The Windows transport checks the
 adapter's alignment mask, actual transfer length, SCSI status and sense
@@ -52,15 +59,16 @@ toolchain and the Windows CFG and CET linker settings.
 ```text
 cargo fmt --all -- --check
 cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --all-targets
 ```
 
-On Windows x64, build and smoke-test the release executable.
+On Windows x64, build both release executables and open the desktop app.
 
 ```powershell
-cargo build --locked --release --target x86_64-pc-windows-msvc
+cargo build --locked --workspace --release --target x86_64-pc-windows-msvc
 .\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe --version
+Start-Process .\target\x86_64-pc-windows-msvc\release\sedutil-gui.exe
 ```
 
 On Linux or WSL, run the synthetic parser corpus under libFuzzer.
@@ -80,8 +88,54 @@ and check both lockfiles from this directory.
 
 ```text
 cargo deny --locked check
+cargo deny --locked --workspace --target x86_64-pc-windows-msvc check
 cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml check
 ```
+
+## Find disks
+
+Run `sedutil-rs list --json` in elevated PowerShell. It lists Windows disk
+interfaces and tries Discovery 0 on USB/SCSI devices. The `opal_status`
+field distinguishes advertised Opal 2.0, advertised Opal 1.0, a successful
+response without either descriptor, an unavailable probe and an unsupported
+transport. `unavailable_interfaces` counts disks whose Windows interface
+could not be opened or identified during the scan. Native NVMe and SATA
+are listed by Windows bus type and have an unsupported transport status.
+
+## Desktop app
+
+Open `sedutil-gui.exe` and approve the Windows elevation prompt. The
+**Disques** list refreshes on Windows disk-interface arrival and removal
+notifications. The automatic scan sends only INQUIRY and Discovery 0 to
+USB/SCSI devices.
+
+- **Vue d’ensemble** shows Windows disk state, the last verified LR0 state
+  and actions for inspection, provisioning checks and LR0 changes. The
+  mount checkbox controls whether lock and unlock also change Windows disk
+  state.
+- **Inspection** shows the result of a fresh disk scan when you click
+  **Inspecter le disque**. It displays Windows metadata for all listed
+  transports and Discovery 0 for USB/SCSI disks that return it.
+- **Plages Opal** reads LR0, one numbered range or the entire locking table.
+  The desktop app defaults to the compatible read/write Opal session for
+  these reads. Both session modes use GET for range data. Clear the session
+  checkbox to request a read-only session.
+- **Récupération** previews PSID Revert with Discovery 0.
+- **Journal** shows completed operations and errors. The diagnostic export
+  uses a Windows save dialog and masks serial numbers in the JSON file.
+
+For an Admin1 action, verify the displayed target, select the historical
+SCSI credential profile when it matches the disk and enter the masked
+password. The app cancels a pending confirmation on a disk-interface
+change. Operations recheck the selected disk's number and serial on the
+device handle.
+
+For hardware acceptance, open the GUI with the test disk disconnected.
+Connect it and verify that it appears with the expected Opal status. Read
+LR0 and a numbered range. Test lock and unlock on a data volume with a
+witness file as described below, then disconnect the device and verify
+that its row disappears. Repeat detection with a USB disk from another
+vendor and an internal NVMe disk.
 
 ## Hardware acceptance test
 
@@ -253,7 +307,8 @@ With `--no-auto-mount`, bring the disk online yourself after a successful
 - Rust CI runs on branch pushes and PRs. It tests on Ubuntu and Windows,
   fuzzes the parser on Linux, checks both Cargo lockfiles against RustSec and
   the local dependency policy, and scans Rust and Actions workflows with
-  CodeQL. The weekly run uses the default branch. A Windows x64 ZIP is downloadable from the run's Artifacts.
+  CodeQL. The weekly run uses the default branch. Download the Windows x64
+  ZIP with both executables and third-party notices from the run's Artifacts.
 - The release job consumes the Windows ZIP from the same run after the
   tests, fuzzing and scans finish. A signed annotated tag matching the Cargo
   version triggers publication. The job verifies the tag signature through
@@ -272,7 +327,7 @@ With `--no-auto-mount`, bring the disk online yourself after a successful
 
 ## Project history and license
 
-This Rust CLI is licensed under [GPL-3.0-or-later](LICENSE.txt). The earlier
+The Rust CLI and desktop app are licensed under [GPL-3.0-or-later](LICENSE.txt). The earlier
 sedutil C++ implementation was developed by Bright Plaza Inc. (Copyright
 2014–2017) and other contributors. Its source, build instructions and
 notices remain available in the [historical tree](https://github.com/Shaneosaure/sedutil/tree/5af6caf6f73050dc689ade3cb63678d1bf81ea39).
