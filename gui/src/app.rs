@@ -9,6 +9,7 @@ use sedutil_rs::windows::{
     self, Diagnostic, DiskInfo, DiskNotifications, Inventory, LockingInspection, LockingRange,
     ProbeStatus,
 };
+use sedutil_rs::{CredentialProfile, ProvisionStep};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -43,6 +44,7 @@ impl Job {
 struct Prompt {
     target: Target,
     operation: Operation,
+    profile: CredentialProfile,
     password: Zeroizing<String>,
     password_confirmation: Zeroizing<String>,
     show_password: bool,
@@ -55,7 +57,7 @@ struct Prompt {
 struct Details {
     lr0: Option<LockingRange>,
     ranges: Option<LockingInspection>,
-    session_mode: Option<&'static str>,
+    session: Option<(&'static str, CredentialProfile)>,
     diagnostic: Option<Diagnostic>,
     last_json: Option<Value>,
     selected_range: u16,
@@ -67,7 +69,7 @@ impl Default for Details {
         Self {
             lr0: None,
             ranges: None,
-            session_mode: None,
+            session: None,
             diagnostic: None,
             last_json: None,
             selected_range: 0,
@@ -80,7 +82,7 @@ impl Details {
     fn invalidate_observations(&mut self) {
         self.lr0 = None;
         self.ranges = None;
-        self.session_mode = None;
+        self.session = None;
         self.diagnostic = None;
         self.last_json = None;
     }
@@ -100,6 +102,7 @@ pub struct App {
     inventory: Option<Inventory>,
     inventory_error: Option<String>,
     selected: Option<Target>,
+    credential_profile: CredentialProfile,
     show_serial: bool,
     details: Details,
     tab: Tab,
@@ -134,6 +137,7 @@ impl App {
             inventory: None,
             inventory_error: None,
             selected: None,
+            credential_profile: CredentialProfile::default(),
             show_serial: false,
             details: Details::default(),
             tab: Tab::Overview,
@@ -185,6 +189,7 @@ impl App {
     fn select(&mut self, target: Option<Target>) {
         if target != self.selected {
             self.selected = target;
+            self.credential_profile = CredentialProfile::default();
             self.show_serial = false;
             self.details = Details::default();
             self.manage_mount = true;
@@ -209,6 +214,11 @@ impl App {
             self.prompt = Some(Prompt {
                 target,
                 operation,
+                profile: if operation == Operation::Provision(ProvisionStep::TakeOwnership) {
+                    CredentialProfile::DeviceSerialV1
+                } else {
+                    self.credential_profile
+                },
                 password: Zeroizing::new(String::new()),
                 password_confirmation: Zeroizing::new(String::new()),
                 show_password: false,
@@ -222,6 +232,7 @@ impl App {
                 Request::Run {
                     target,
                     operation,
+                    profile: self.credential_profile,
                     password: None,
                 },
                 Job::Device(operation),
@@ -231,10 +242,14 @@ impl App {
 
     fn confirm_password(&mut self, prompt: Prompt) {
         if self.ready() && self.selected.as_ref() == Some(&prompt.target) {
+            if prompt.operation != Operation::RevertPsid {
+                self.credential_profile = prompt.profile;
+            }
             self.submit(
                 Request::Run {
                     target: prompt.target,
                     operation: prompt.operation,
+                    profile: prompt.profile,
                     password: Some(prompt.password),
                 },
                 Job::Device(prompt.operation),
@@ -435,7 +450,7 @@ impl App {
             Output::Lr0(report) => {
                 self.details.lr0 = Some(report.lr0);
                 self.details.ranges = None;
-                self.details.session_mode = Some(report.session_mode);
+                self.details.session = Some((report.session_mode, report.credential_profile));
                 self.tab = Tab::Ranges;
             }
             Output::Ranges(report) => {
@@ -443,7 +458,7 @@ impl App {
                     self.details.lr0 = Some(row.state);
                 }
                 self.details.ranges = Some(report.locking);
-                self.details.session_mode = Some(report.session_mode);
+                self.details.session = Some((report.session_mode, report.credential_profile));
                 self.tab = Tab::Ranges;
             }
             Output::Diagnostic(report) => {
@@ -457,7 +472,7 @@ impl App {
             Output::Transition(report) => {
                 self.details.lr0 = Some(report.transition.lr0);
                 self.details.ranges = None;
-                self.details.session_mode = Some("read-write");
+                self.details.session = Some(("read-write", report.credential_profile));
                 self.details.diagnostic = None;
             }
         }

@@ -7,10 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hmac::Hmac;
-use pbkdf2::pbkdf2;
 use serde::Serialize;
-use sha1::Sha1;
 use zeroize::Zeroizing;
 
 use crate::Lr0Operation;
@@ -95,10 +92,9 @@ pub(super) fn read_lr0(
     com_id: u16,
     host: u32,
     compat_rw_session: bool,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<LockingRange> {
-    let session = open_session(transport, com_id, host, compat_rw_session, password, salt)?;
+    let session = open_session(transport, com_id, host, compat_rw_session, challenge)?;
     let values = read_range(transport, com_id, session, 0)?;
     finish(transport, com_id, session, values)
 }
@@ -108,11 +104,10 @@ pub(super) fn read_locking(
     com_id: u16,
     host: u32,
     compat_rw_session: bool,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
     selected_range: Option<u16>,
 ) -> Result<LockingInspection> {
-    let session = open_session(transport, com_id, host, compat_rw_session, password, salt)?;
+    let session = open_session(transport, com_id, host, compat_rw_session, challenge)?;
     let result = read_locking_rows(transport, com_id, session, selected_range)?;
     finish(transport, com_id, session, result)
 }
@@ -171,10 +166,9 @@ pub(super) fn set_lr0(
     com_id: u16,
     host: u32,
     operation: Lr0Operation,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<SetLr0Result> {
-    let session = open_session(transport, com_id, host, true, password, salt)?;
+    let session = open_session(transport, com_id, host, true, challenge)?;
     let before = match read_range(transport, com_id, session, 0)? {
         Ok(before) => before,
         Err(error) => return finish(transport, com_id, session, Err(error)),
@@ -275,10 +269,8 @@ fn open_session(
     com_id: u16,
     host: u32,
     compat_rw_session: bool,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<Session> {
-    let challenge = legacy_challenge(password, salt)?;
     start_authenticated_session(
         transport,
         com_id,
@@ -287,17 +279,6 @@ fn open_session(
         LOCKING_SP,
         Some((ADMIN1, &*challenge)),
     )
-}
-
-fn legacy_challenge(password: Zeroizing<String>, salt: &[u8; 20]) -> Result<Zeroizing<[u8; 32]>> {
-    if password.is_empty() || password.len() > 256 || password.as_bytes().contains(&0) {
-        return Err("Opal password must contain 1–256 UTF-8 bytes without NUL".into());
-    }
-
-    let mut challenge = Zeroizing::new([0; 32]);
-    pbkdf2::<Hmac<Sha1>>(password.as_bytes(), salt, 75_000, &mut *challenge)
-        .map_err(|_| "unable to initialize the legacy Opal derivation")?;
-    Ok(challenge)
 }
 
 fn start_authenticated_session(
@@ -759,7 +740,12 @@ mod tests {
         host: HOST,
         tper: 0x1234,
     };
-    const SALT: [u8; 20] = *b"Samsung \0\0\0\0\0\0\0\0\0\0\0\0";
+    // Public compatibility vector used as an opaque fixture for the transport.
+    const TEST_CHALLENGE: [u8; 32] = [
+        0x1b, 0xc5, 0xe2, 0x7d, 0xbd, 0x51, 0xbb, 0x10, 0xc5, 0x01, 0x2a, 0xe2, 0xf0, 0x02, 0xce,
+        0x69, 0xa6, 0x10, 0xff, 0x4b, 0xd6, 0xeb, 0x0e, 0x5a, 0x80, 0xb9, 0xf0, 0x2d, 0xa8, 0x79,
+        0xe7, 0x8b,
+    ];
 
     fn sync_reply(host: u8) -> Vec<u8> {
         let mut payload = vec![
@@ -801,18 +787,13 @@ mod tests {
             COM_ID,
             HOST,
             ProvisionStep::TakeOwnership,
-            Zeroizing::new("new password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
         .unwrap();
         assert_eq!(sim.sent.len(), 7);
         assert!(sim.sent[3].windows(4).any(|bytes| bytes == b"msid"));
         assert_eq!(&sim.sent[5][HEADER + 11..HEADER + 19], &SET);
-        assert!(
-            !sim.sent
-                .iter()
-                .any(|packet| packet.windows(12).any(|bytes| bytes == b"new password"))
-        );
+        assert!(sim.sent[5].windows(32).any(|bytes| bytes == TEST_CHALLENGE));
     }
 
     #[test]
@@ -834,8 +815,7 @@ mod tests {
             COM_ID,
             HOST,
             ProvisionStep::ActivateLockingSp,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
         .unwrap_err();
         assert!(error.to_string().contains("Outcome uncertain"));
@@ -981,14 +961,7 @@ mod tests {
     }
 
     fn test_read(sim: &mut Sim) -> Result<LockingRange> {
-        read_lr0(
-            sim,
-            COM_ID,
-            HOST,
-            false,
-            Zeroizing::new("password".into()),
-            &SALT,
-        )
+        read_lr0(sim, COM_ID, HOST, false, Zeroizing::new(TEST_CHALLENGE))
     }
 
     fn max_ranges_reply(value: &[u8]) -> Vec<u8> {
@@ -1005,8 +978,7 @@ mod tests {
             COM_ID,
             HOST,
             false,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
             range,
         )
     }
@@ -1287,8 +1259,7 @@ mod tests {
             COM_ID,
             HOST,
             Lr0Operation::Unlock,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
     }
 
@@ -1323,8 +1294,7 @@ mod tests {
             COM_ID,
             HOST,
             Lr0Operation::EnableLocking,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
         .unwrap();
         assert!(result.changed);
@@ -1367,8 +1337,7 @@ mod tests {
                 COM_ID,
                 HOST,
                 Lr0Operation::EnableLocking,
-                Zeroizing::new("password".into()),
-                &SALT,
+                Zeroizing::new(TEST_CHALLENGE),
             );
             if locked {
                 assert!(
@@ -1442,8 +1411,7 @@ mod tests {
             COM_ID,
             HOST,
             Lr0Operation::Lock,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
         .unwrap();
         assert!(result.changed);
@@ -1489,8 +1457,7 @@ mod tests {
                 COM_ID,
                 HOST,
                 Lr0Operation::Lock,
-                Zeroizing::new("password".into()),
-                &SALT,
+                Zeroizing::new(TEST_CHALLENGE),
             );
             if let Some(error) = error {
                 assert!(result.unwrap_err().to_string().contains(error));
@@ -1612,24 +1579,5 @@ mod tests {
                 .contains("readback confirmed the unlock")
         );
         assert_eq!(sim.sent.len(), 5);
-    }
-
-    #[test]
-    fn rejects_invalid_passwords_before_any_io() {
-        let mut sim = Sim::default();
-        for invalid in [String::new(), "x".repeat(257), "a\0b".into()] {
-            assert!(
-                read_lr0(
-                    &mut sim,
-                    COM_ID,
-                    HOST,
-                    false,
-                    Zeroizing::new(invalid),
-                    &SALT
-                )
-                .is_err()
-            );
-            assert!(sim.sent.is_empty());
-        }
     }
 }

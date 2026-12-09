@@ -2,7 +2,7 @@
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use sedutil_rs::windows::{self, DiskAddress};
-use sedutil_rs::{DiagnosticKind, Lr0Operation, ProvisionStep};
+use sedutil_rs::{CredentialProfile, DiagnosticKind, Lr0Operation, ProvisionStep};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -10,17 +10,20 @@ use std::process::ExitCode;
 const DEVICE_PREFIX: &str = r"\\.\PhysicalDrive";
 const USAGE: &str = r"Usage: sedutil-rs list --json
        sedutil-rs inspect --json \\.\PhysicalDriveN
-       sedutil-rs inspect-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--compat-rw-session]
-       sedutil-rs inspect-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--range N] [--compat-rw-session]
+       sedutil-rs inspect-lr0 PROFILE --serial SERIAL --json \\.\PhysicalDriveN [--compat-rw-session]
+       sedutil-rs inspect-locking PROFILE --serial SERIAL --json \\.\PhysicalDriveN [--range N] [--compat-rw-session]
        sedutil-rs provision-check --serial SERIAL --json \\.\PhysicalDriveN
-       sedutil-rs take-ownership --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
-       sedutil-rs activate-locking-sp --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs take-ownership --device-serial-v1 --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs activate-locking-sp PROFILE --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs psid-revert --dry-run --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs psid-revert --confirm-erase --serial SERIAL --json \\.\PhysicalDriveN
-       sedutil-rs enable-lr0-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
-       sedutil-rs unlock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-mount]
-       sedutil-rs lock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-unmount]
+       sedutil-rs enable-lr0-locking PROFILE --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs unlock-lr0 PROFILE --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-mount]
+       sedutil-rs lock-lr0 PROFILE --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-unmount]
        sedutil-rs --version
+
+PROFILE is --device-serial-v1 for new provisioning or --legacy-scsi-salt for
+credentials previously set with the historical SCSI profile.
 
 Inspect USB/SCSI and NVMe disks on Windows x64. LR0 operations use USB/SCSI.
 Run from an elevated terminal. By default, lock-lr0 takes the disk offline
@@ -35,11 +38,13 @@ enum Action {
     InspectLr0 {
         index: u32,
         serial: String,
+        profile: CredentialProfile,
         compat_rw_session: bool,
     },
     InspectLocking {
         index: u32,
         serial: String,
+        profile: CredentialProfile,
         compat_rw_session: bool,
         range: Option<u16>,
     },
@@ -51,6 +56,7 @@ enum Action {
     Provision {
         index: u32,
         serial: String,
+        profile: CredentialProfile,
         step: ProvisionStep,
     },
     RevertPsid {
@@ -60,6 +66,7 @@ enum Action {
     SetLr0 {
         index: u32,
         serial: String,
+        profile: CredentialProfile,
         operation: Lr0Operation,
         manage_mount: bool,
     },
@@ -108,29 +115,32 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
         }
         [cmd, profile, serial_flag, serial, json, device]
             if (cmd == "take-ownership" || cmd == "activate-locking-sp")
-                && profile == "--legacy-scsi-salt"
                 && serial_flag == "--serial"
                 && json == "--json" =>
         {
+            let profile = credential_profile(profile)?;
+            let step = if cmd == "take-ownership" {
+                if profile != CredentialProfile::DeviceSerialV1 {
+                    return Err("take-ownership requires --device-serial-v1");
+                }
+                ProvisionStep::TakeOwnership
+            } else {
+                ProvisionStep::ActivateLockingSp
+            };
             Ok(Action::Provision {
                 index: disk_index(device)?,
                 serial: disk_serial(serial)?,
-                step: if cmd == "take-ownership" {
-                    ProvisionStep::TakeOwnership
-                } else {
-                    ProvisionStep::ActivateLockingSp
-                },
+                profile,
+                step,
             })
         }
         [cmd, profile, serial_flag, serial, json, device]
-            if cmd == "enable-lr0-locking"
-                && profile == "--legacy-scsi-salt"
-                && serial_flag == "--serial"
-                && json == "--json" =>
+            if cmd == "enable-lr0-locking" && serial_flag == "--serial" && json == "--json" =>
         {
             Ok(Action::SetLr0 {
                 index: disk_index(device)?,
                 serial: disk_serial(serial)?,
+                profile: credential_profile(profile)?,
                 operation: Lr0Operation::EnableLocking,
                 manage_mount: false,
             })
@@ -143,15 +153,12 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
             json,
             device,
             options @ ..,
-        ] if cmd == "inspect-locking"
-            && profile == "--legacy-scsi-salt"
-            && serial_flag == "--serial"
-            && json == "--json" =>
-        {
+        ] if cmd == "inspect-locking" && serial_flag == "--serial" && json == "--json" => {
             let (range, compat_rw_session) = locking_options(options)?;
             Ok(Action::InspectLocking {
                 index: disk_index(device)?,
                 serial: disk_serial(serial)?,
+                profile: credential_profile(profile)?,
                 compat_rw_session,
                 range,
             })
@@ -165,12 +172,12 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
             device,
             options @ ..,
         ] if (cmd == "inspect-lr0" || cmd == "unlock-lr0" || cmd == "lock-lr0")
-            && profile == "--legacy-scsi-salt"
             && serial_flag == "--serial"
             && json == "--json" =>
         {
             let serial = disk_serial(serial)?;
             let index = disk_index(device)?;
+            let profile = credential_profile(profile)?;
             if cmd == "inspect-lr0" {
                 let compat_rw_session = match options {
                     [] => false,
@@ -180,6 +187,7 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
                 Ok(Action::InspectLr0 {
                     index,
                     serial,
+                    profile,
                     compat_rw_session,
                 })
             } else {
@@ -198,6 +206,7 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
                 Ok(Action::SetLr0 {
                     index,
                     serial,
+                    profile,
                     operation: if locked {
                         Lr0Operation::Lock
                     } else {
@@ -208,6 +217,14 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
             }
         }
         _ => Err("unsupported arguments (see --help)"),
+    }
+}
+
+fn credential_profile(profile: &OsStr) -> Result<CredentialProfile, &'static str> {
+    match profile.to_str() {
+        Some("--device-serial-v1") => Ok(CredentialProfile::DeviceSerialV1),
+        Some("--legacy-scsi-salt") => Ok(CredentialProfile::LegacyScsiSalt),
+        _ => Err("expected --device-serial-v1 or --legacy-scsi-salt"),
     }
 }
 
@@ -273,12 +290,14 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         Action::InspectLr0 {
             index,
             serial,
+            profile,
             compat_rw_session,
         } => {
             let address = DiskAddress::physical(index);
-            let report = windows::inspect_lr0(&address, &serial, compat_rw_session, || {
-                prompt_admin1("Read LR0", &address, &serial)
-            })?;
+            let report =
+                windows::inspect_lr0(&address, &serial, profile, compat_rw_session, || {
+                    prompt_admin1("Read LR0", &address, &serial)
+                })?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -286,14 +305,19 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         Action::InspectLocking {
             index,
             serial,
+            profile,
             compat_rw_session,
             range,
         } => {
             let address = DiskAddress::physical(index);
-            let report =
-                windows::inspect_locking(&address, &serial, compat_rw_session, range, || {
-                    prompt_admin1("Read locking ranges", &address, &serial)
-                })?;
+            let report = windows::inspect_locking(
+                &address,
+                &serial,
+                profile,
+                compat_rw_session,
+                range,
+                || prompt_admin1("Read locking ranges", &address, &serial),
+            )?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -311,11 +335,12 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         Action::Provision {
             index,
             serial,
+            profile,
             step,
         } => {
             use zeroize::Zeroizing;
             let address = DiskAddress::physical(index);
-            let report = windows::provision(&address, &serial, step, || {
+            let report = windows::provision(&address, &serial, step, profile, || {
                 let path = address.physical_path();
                 let label = match step {
                     ProvisionStep::TakeOwnership => "New SID password",
@@ -362,6 +387,7 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         Action::SetLr0 {
             index,
             serial,
+            profile,
             operation,
             manage_mount,
         } => {
@@ -372,9 +398,10 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
                 Lr0Operation::Lock => "Lock LR0",
                 Lr0Operation::Unlock => "Unlock LR0",
             };
-            let report = windows::set_lr0(&address, &serial, operation, manage_mount, || {
-                prompt_admin1(label, &address, &serial)
-            })?;
+            let report =
+                windows::set_lr0(&address, &serial, profile, operation, manage_mount, || {
+                    prompt_admin1(label, &address, &serial)
+                })?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -470,6 +497,7 @@ mod tests {
             Ok(Action::InspectLocking {
                 index: 23,
                 serial: "T7-123".into(),
+                profile: CredentialProfile::LegacyScsiSalt,
                 compat_rw_session: false,
                 range: None,
             }),
@@ -483,6 +511,7 @@ mod tests {
                 Ok(Action::InspectLocking {
                     index: 23,
                     serial: "T7-123".into(),
+                    profile: CredentialProfile::LegacyScsiSalt,
                     compat_rw_session: true,
                     range: Some(1),
                 }),
@@ -531,6 +560,7 @@ mod tests {
             Ok(Action::InspectLr0 {
                 index: 23,
                 serial: "T7-123".into(),
+                profile: CredentialProfile::LegacyScsiSalt,
                 compat_rw_session: false
             })
         );
@@ -540,6 +570,7 @@ mod tests {
             Ok(Action::InspectLr0 {
                 index: 23,
                 serial: "T7-123".into(),
+                profile: CredentialProfile::LegacyScsiSalt,
                 compat_rw_session: true,
             })
         );
@@ -554,7 +585,46 @@ mod tests {
     }
 
     #[test]
-    fn lock_and_unlock_require_the_serial_and_legacy_profile() {
+    fn new_sid_uses_the_device_profile_and_existing_sid_can_use_either_profile() {
+        let mut args = [
+            "take-ownership",
+            "--device-serial-v1",
+            "--serial",
+            "T7-123",
+            "--json",
+            r"\\.\PhysicalDrive23",
+        ];
+        assert_eq!(
+            cli(&args),
+            Ok(Action::Provision {
+                index: 23,
+                serial: "T7-123".into(),
+                profile: CredentialProfile::DeviceSerialV1,
+                step: ProvisionStep::TakeOwnership,
+            })
+        );
+        args[1] = "--legacy-scsi-salt";
+        assert!(cli(&args).is_err());
+        args[0] = "activate-locking-sp";
+        for (flag, profile) in [
+            ("--device-serial-v1", CredentialProfile::DeviceSerialV1),
+            ("--legacy-scsi-salt", CredentialProfile::LegacyScsiSalt),
+        ] {
+            args[1] = flag;
+            assert_eq!(
+                cli(&args),
+                Ok(Action::Provision {
+                    index: 23,
+                    serial: "T7-123".into(),
+                    profile,
+                    step: ProvisionStep::ActivateLockingSp,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn lock_and_unlock_require_the_serial_and_explicit_profile() {
         let mut args: Vec<OsString> = [
             "unlock-lr0",
             "--legacy-scsi-salt",
@@ -571,6 +641,7 @@ mod tests {
             Ok(Action::SetLr0 {
                 index: 23,
                 serial: "T7-123".into(),
+                profile: CredentialProfile::LegacyScsiSalt,
                 operation: Lr0Operation::Unlock,
                 manage_mount: true,
             })
@@ -581,6 +652,7 @@ mod tests {
             Ok(Action::SetLr0 {
                 index: 23,
                 serial: "T7-123".into(),
+                profile: CredentialProfile::LegacyScsiSalt,
                 operation: Lr0Operation::Lock,
                 manage_mount: true,
             })
@@ -613,6 +685,7 @@ mod tests {
             Ok(Action::SetLr0 {
                 index: 23,
                 serial: "T7-123".into(),
+                profile: CredentialProfile::LegacyScsiSalt,
                 operation: Lr0Operation::EnableLocking,
                 manage_mount: false,
             })
@@ -665,6 +738,7 @@ mod tests {
                     Ok(Action::SetLr0 {
                         index: 23,
                         serial: "T7-123".into(),
+                        profile: CredentialProfile::LegacyScsiSalt,
                         operation,
                         manage_mount,
                     })

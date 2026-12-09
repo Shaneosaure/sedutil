@@ -9,7 +9,7 @@ use sedutil_rs::windows::{
     self, AuthenticatedReport, DiagnosticReport, DiskAddress, DiskInfo, Inventory, LockingReport,
     ProvisionReport, PsidRevertReport, SetLr0Report,
 };
-use sedutil_rs::{DiagnosticKind, Lr0Operation, ProvisionStep};
+use sedutil_rs::{CredentialProfile, DiagnosticKind, Lr0Operation, ProvisionStep};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -74,6 +74,18 @@ impl Operation {
             format!(
                 "Le disque a rejeté cette ouverture de session en lecture seule. Activez le mode lecture/écriture compatible et relancez la lecture. {error}"
             )
+        } else if error == "StartSession: NOT_AUTHORIZED (0x01)"
+            && matches!(
+                self,
+                Self::ReadLr0(_)
+                    | Self::ReadRanges(..)
+                    | Self::Change(..)
+                    | Self::Provision(ProvisionStep::ActivateLockingSp)
+            )
+        {
+            format!(
+                "Authentification refusée. Vérifiez le mot de passe et le profil utilisé lors du provisionnement. {error}"
+            )
         } else {
             error.to_owned()
         }
@@ -103,6 +115,7 @@ pub enum Request {
     Run {
         target: Target,
         operation: Operation,
+        profile: CredentialProfile,
         password: Option<Zeroizing<String>>,
     },
     Save(PathBuf, Value),
@@ -148,9 +161,10 @@ pub fn start(ctx: egui::Context) -> (Sender<Request>, Receiver<Reply>) {
                 Request::Run {
                     target,
                     operation,
+                    profile,
                     password,
                 } => {
-                    let result = run(&target, operation, password)
+                    let result = run(&target, operation, profile, password)
                         .map(Box::new)
                         .map_err(|e| e.to_string());
                     Reply::Worked(target, operation, result)
@@ -174,6 +188,7 @@ pub fn start(ctx: egui::Context) -> (Sender<Request>, Receiver<Reply>) {
 fn run(
     target: &Target,
     operation: Operation,
+    profile: CredentialProfile,
     password: Option<Zeroizing<String>>,
 ) -> windows::Result<Output> {
     let address = &target.address;
@@ -190,24 +205,30 @@ fn run(
             windows::inspect_disk(address, target.serial.as_deref()).map(Output::Inspection)
         }
         Operation::ReadLr0(rw) => {
-            windows::inspect_lr0(address, serial()?, rw, password).map(Output::Lr0)
+            windows::inspect_lr0(address, serial()?, profile, rw, password).map(Output::Lr0)
         }
         Operation::ReadRanges(range, rw) => {
-            windows::inspect_locking(address, serial()?, rw, range, password).map(Output::Ranges)
+            windows::inspect_locking(address, serial()?, profile, rw, range, password)
+                .map(Output::Ranges)
         }
         Operation::Diagnose(kind) => {
             windows::diagnose(address, serial()?, kind).map(Output::Diagnostic)
         }
         Operation::Provision(step) => {
-            windows::provision(address, serial()?, step, password).map(Output::Provision)
+            windows::provision(address, serial()?, step, profile, password).map(Output::Provision)
         }
         Operation::RevertPsid => {
             windows::revert_psid(address, serial()?, password).map(Output::Reverted)
         }
-        Operation::Change(operation, manage_mount) => {
-            windows::set_lr0(address, serial()?, operation, manage_mount, password)
-                .map(Output::Transition)
-        }
+        Operation::Change(operation, manage_mount) => windows::set_lr0(
+            address,
+            serial()?,
+            profile,
+            operation,
+            manage_mount,
+            password,
+        )
+        .map(Output::Transition),
     }
 }
 

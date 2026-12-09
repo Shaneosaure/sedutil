@@ -2,8 +2,8 @@
 
 use super::{
     END_LIST, END_NAME, LIST, LOCKING_SP, NAME, OUT_LEN, Result, STATUS_TRAILER, Session,
-    Transport, Zeroizing, call, finish, frame, get_columns, legacy_challenge, method_body,
-    parse_columns, session_call, start_authenticated_session,
+    Transport, Zeroizing, call, finish, frame, get_columns, method_body, parse_columns,
+    session_call, start_authenticated_session,
 };
 use crate::ProvisionStep;
 use std::time::Duration;
@@ -66,10 +66,8 @@ pub(crate) fn provision(
     com_id: u16,
     host: u32,
     step: ProvisionStep,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<()> {
-    let challenge = legacy_challenge(password, salt)?;
     let msid = match step {
         ProvisionStep::TakeOwnership => Some(read_msid(transport, com_id, host)?),
         ProvisionStep::ActivateLockingSp => None,

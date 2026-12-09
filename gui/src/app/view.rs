@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2,
 };
 use sedutil_rs::windows::{Diagnostic, DiskInfo, LockingRange, ProbeStatus, Report};
-use sedutil_rs::{DiagnosticKind, Lr0Operation, ProvisionStep};
+use sedutil_rs::{CredentialProfile, DiagnosticKind, Lr0Operation, ProvisionStep};
 
 const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 29);
 const RAIL: Color32 = Color32::from_rgb(20, 29, 42);
@@ -815,7 +815,7 @@ fn ranges(ui: &mut Ui, disk: &DiskInfo, details: &mut Details, ready: bool) -> O
     } else if reason.is_none() {
         ui.label(RichText::new("Lisez LR0 ou une plage pour afficher son état.").color(MUTED));
     }
-    if let Some(mode) = details.session_mode {
+    if let Some((mode, profile)) = details.session {
         let mode = if mode == "read-write" {
             "lecture/écriture"
         } else {
@@ -823,7 +823,8 @@ fn ranges(ui: &mut Ui, disk: &DiskInfo, details: &mut Details, ready: bool) -> O
         };
         ui.label(
             RichText::new(format!(
-                "Dernière session · {mode} · Profil SCSI historique"
+                "Dernière session · {mode} · {}",
+                credential_profile_label(profile)
             ))
             .color(MUTED),
         );
@@ -878,8 +879,23 @@ fn credential_dialog(ui: &mut Ui, disk: &DiskInfo, prompt: &mut Prompt) -> (bool
         ui.label(RichText::new("L’œil ci-dessus affiche le numéro à recopier. L’ordre des caractères peut différer sur l’étiquette.").color(MUTED));
         ui.add(egui::TextEdit::singleline(&mut prompt.serial_confirmation).char_limit(256))
             .labelled_by(label.id);
+    } else if prompt.operation == Operation::Provision(ProvisionStep::TakeOwnership) {
+        ui.label(RichText::new("Profil d’authentification · Série du disque (v1)").color(MUTED));
     } else {
-        ui.label(RichText::new("Profil d’authentification · SCSI historique").color(MUTED));
+        egui::ComboBox::from_label("Profil d’authentification")
+            .selected_text(credential_profile_label(prompt.profile))
+            .show_ui(ui, |ui| {
+                for profile in [
+                    CredentialProfile::DeviceSerialV1,
+                    CredentialProfile::LegacyScsiSalt,
+                ] {
+                    ui.selectable_value(
+                        &mut prompt.profile,
+                        profile,
+                        credential_profile_label(profile),
+                    );
+                }
+            });
     }
     let label = match prompt.operation {
         Operation::Provision(ProvisionStep::TakeOwnership) => "Nouveau mot de passe SID",
@@ -941,6 +957,13 @@ fn credential_dialog(ui: &mut Ui, disk: &DiskInfo, prompt: &mut Prompt) -> (bool
         (confirm, ui.button("Annuler").clicked())
     })
     .inner
+}
+
+fn credential_profile_label(profile: CredentialProfile) -> &'static str {
+    match profile {
+        CredentialProfile::DeviceSerialV1 => "Série du disque (v1)",
+        CredentialProfile::LegacyScsiSalt => "SCSI historique",
+    }
 }
 
 fn password_field(

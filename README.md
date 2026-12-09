@@ -41,8 +41,17 @@ implementation is the C++ tag `sedutil-win-v0.1.0-rc.1` at
 `cbd3c5187b24e19ce9a4241e40ab2e55f902df6a`.
 
 The historical salt is shared by devices that return the same SCSI Vendor
-ID. Use this compatibility profile for drives provisioned with that
-derivation.
+ID. The `--legacy-scsi-salt` compatibility profile is available for
+credentials already set with that derivation.
+
+New SID credentials use `--device-serial-v1`. This profile derives the
+Opal challenge with PBKDF2-HMAC-SHA-256 (600,000 iterations, 32-byte output).
+Its deterministic, public salt is SHA-256 of the displayed SCSI INQUIRY
+vendor in UTF-8, prefixed with its 8-byte big-endian byte length, followed
+by the verified Windows serial in UTF-8. Use the same profile when activating the
+Locking SP and authenticating as Admin1. If a different adapter or driver
+changes the reported vendor or serial, use the connection that exposes the
+original identity. The tool attempts only the selected profile.
 
 The parser follows TCG Storage Architecture Core 2.01 §3.3.6 and reads the
 Opal V2 fields defined in the Opal SSC. Discovery reports geometry and DataStore
@@ -131,11 +140,11 @@ devices, and Discovery 0 to NVMe devices.
 - **Journal** shows completed operations and errors. The diagnostic export
   uses a Windows save dialog and masks serial numbers in the JSON file.
 
-For SID and Admin1 actions, the desktop app displays the historical SCSI
-credential profile it uses. Verify the displayed disk and enter its SCSI
-profile password in the masked field. The app cancels a pending confirmation
-on a disk-interface change. Operations recheck the selected disk's number
-and serial on the device handle.
+For SID and Admin1 actions, verify the displayed disk and enter its
+password. New SID credentials use **Série du disque (v1)**. For existing
+credentials, select the profile used when the password was set. The app
+cancels a pending confirmation on a disk-interface change. Operations
+recheck the selected disk's number and serial on the device handle.
 
 For hardware acceptance, open the GUI with the test disk disconnected.
 Connect it and verify that it appears with the expected Opal status. Read
@@ -174,7 +183,9 @@ on the same device handle before prompting.
 .\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe inspect-lr0 --legacy-scsi-salt --serial $serial --json $device
 ```
 
-Use the existing Admin1 password from the sedutil 1.20.0 Linux SCSI profile.
+Use the existing Admin1 password and its provisioning profile. The example
+below uses historical credentials. Replace `--legacy-scsi-salt` with
+`--device-serial-v1` for the devices newly provisioned by this tool.
 The console prompt masks input and the CLI submits one authentication
 attempt. A rejected attempt may count toward the device's lockout policy.
 The CLI uses an Opal read-only session, reads columns 3 through 8 of the
@@ -245,8 +256,8 @@ profile for the initial Admin1 session after activation. These operations
 do not configure LR0 lock bits or MBR shadowing.
 
 ```powershell
-.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe take-ownership --legacy-scsi-salt --serial $serial --json $device
-.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe activate-locking-sp --legacy-scsi-salt --serial $serial --json $device
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe take-ownership --device-serial-v1 --serial $serial --json $device
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe activate-locking-sp --device-serial-v1 --serial $serial --json $device
 ```
 
 **PSID Revert is destructive.** Use it only on an expendable or backed-up

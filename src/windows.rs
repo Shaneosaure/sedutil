@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::ptr::{from_mut, from_ref, null, null_mut};
 
 use crate::{
-    DiagnosticKind, Lr0Operation, ProvisionStep, diagnostics,
+    CredentialProfile, DiagnosticKind, Lr0Operation, ProvisionStep, credentials, diagnostics,
     discovery::Discovery,
     inquiry::{Inquiry, STANDARD_INQUIRY_LEN},
     opal,
@@ -118,6 +118,25 @@ pub struct Report {
 }
 
 impl Report {
+    fn derive_challenge(
+        &self,
+        profile: CredentialProfile,
+        password: Zeroizing<String>,
+        legacy_salt: &[u8; 20],
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let serial = self
+            .serial_number
+            .as_deref()
+            .ok_or("disk serial number unavailable")?;
+        let salt = match profile {
+            CredentialProfile::DeviceSerialV1 => credentials::SaltSpec::DeviceSerialV1 {
+                vendor: &self.vendor_id,
+                serial,
+            },
+            CredentialProfile::LegacyScsiSalt => credentials::SaltSpec::LegacyScsiSalt(legacy_salt),
+        };
+        Ok(credentials::derive(salt, password)?)
+    }
     pub fn admin1_available(&self) -> bool {
         self.admin1_com_id().is_ok()
     }
@@ -168,7 +187,7 @@ pub struct AuthenticatedReport {
     #[serde(flatten)]
     inspection: Report,
     authority: &'static str,
-    credential_profile: &'static str,
+    pub credential_profile: CredentialProfile,
     pub session_mode: &'static str,
     pub lr0: LockingRange,
 }
@@ -178,7 +197,7 @@ pub struct LockingReport {
     #[serde(flatten)]
     inspection: Report,
     authority: &'static str,
-    credential_profile: &'static str,
+    pub credential_profile: CredentialProfile,
     pub session_mode: &'static str,
     #[serde(flatten)]
     pub locking: LockingInspection,
@@ -197,7 +216,7 @@ pub struct ProvisionReport {
     #[serde(flatten)]
     inspection: Report,
     operation: ProvisionStep,
-    credential_profile: &'static str,
+    credential_profile: CredentialProfile,
 }
 
 #[derive(Serialize)]
@@ -215,7 +234,7 @@ pub struct SetLr0Report {
     device: String,
     serial_number: String,
     authority: &'static str,
-    credential_profile: &'static str,
+    pub credential_profile: CredentialProfile,
     session_mode: &'static str,
     #[serde(flatten)]
     pub transition: SetLr0Result,
@@ -254,12 +273,16 @@ pub fn provision(
     address: &DiskAddress,
     expected_serial: &str,
     step: ProvisionStep,
+    profile: CredentialProfile,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<ProvisionReport> {
+    if step == ProvisionStep::TakeOwnership && profile != CredentialProfile::DeviceSerialV1 {
+        return Err("new SID credentials require the device-serial-v1 profile".into());
+    }
     let (mut disk, mut inspection, salt) = verified_probe(address, expected_serial)?;
     let com_id = diagnostics::provision_com_id(&inspection.discovery, step)?;
-    let password = get_password()?;
-    opal::provision(&mut disk, com_id, std::process::id(), step, password, &salt)?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
+    opal::provision(&mut disk, com_id, std::process::id(), step, challenge)?;
     let verified = (|| -> Result<Discovery> {
         let response = receive(&disk.device, ReadCommand::Discovery, disk.alignment)?;
         let discovery = Discovery::parse(&response)?;
@@ -272,7 +295,7 @@ pub fn provision(
     Ok(ProvisionReport {
         inspection,
         operation: step,
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
     })
 }
 
@@ -320,6 +343,7 @@ pub fn revert_psid(
 pub fn inspect_lr0(
     address: &DiskAddress,
     expected_serial: &str,
+    profile: CredentialProfile,
     compat_rw_session: bool,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<AuthenticatedReport> {
@@ -329,19 +353,18 @@ pub fn inspect_lr0(
         com_id,
         salt,
     } = admin1_target(address, expected_serial)?;
-    let password = get_password()?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
     let lr0 = opal::read_lr0(
         &mut disk,
         com_id,
         std::process::id(),
         compat_rw_session,
-        password,
-        &salt,
+        challenge,
     )?;
     Ok(AuthenticatedReport {
         inspection,
         authority: "Admin1",
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
         session_mode: if compat_rw_session {
             "read-write"
         } else {
@@ -354,6 +377,7 @@ pub fn inspect_lr0(
 pub fn inspect_locking(
     address: &DiskAddress,
     expected_serial: &str,
+    profile: CredentialProfile,
     compat_rw_session: bool,
     range: Option<u16>,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
@@ -364,20 +388,19 @@ pub fn inspect_locking(
         com_id,
         salt,
     } = admin1_target(address, expected_serial)?;
-    let password = get_password()?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
     let locking = opal::read_locking(
         &mut disk,
         com_id,
         std::process::id(),
         compat_rw_session,
-        password,
-        &salt,
+        challenge,
         range,
     )?;
     Ok(LockingReport {
         inspection,
         authority: "Admin1",
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
         session_mode: if compat_rw_session {
             "read-write"
         } else {
@@ -390,6 +413,7 @@ pub fn inspect_locking(
 pub fn set_lr0(
     address: &DiskAddress,
     expected_serial: &str,
+    profile: CredentialProfile,
     operation: Lr0Operation,
     manage_mount: bool,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
@@ -404,15 +428,8 @@ pub fn set_lr0(
     if operation == Lr0Operation::Lock && !disk.auto_unmount {
         disk.require_offline()?;
     }
-    let password = get_password()?;
-    let transition = opal::set_lr0(
-        &mut disk,
-        com_id,
-        std::process::id(),
-        operation,
-        password,
-        &salt,
-    )?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
+    let transition = opal::set_lr0(&mut disk, com_id, std::process::id(), operation, challenge)?;
     if operation == Lr0Operation::Unlock && manage_mount {
         disk.mount().map_err(|e| format!(
             "LR0 unlock verified, but Windows mount preparation failed: {e}. Check Windows disk state"
@@ -423,7 +440,7 @@ pub fn set_lr0(
         device: inspection.device,
         serial_number: expected_serial.to_owned(),
         authority: "Admin1",
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
         session_mode: "read-write",
         transition,
     })

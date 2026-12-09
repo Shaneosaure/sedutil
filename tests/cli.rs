@@ -10,13 +10,14 @@ fn version_and_help_work_without_a_device() {
     assert!(String::from_utf8_lossy(&help.stdout).contains("inspect --json"));
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("list --json"));
-    assert!(help.contains("inspect-locking --legacy-scsi-salt"));
+    assert!(help.contains("inspect-locking PROFILE"));
+    assert!(help.contains("--legacy-scsi-salt"));
     assert!(help.contains("provision-check --serial"));
     assert!(help.contains("psid-revert --dry-run"));
     assert!(help.contains("psid-revert --confirm-erase"));
-    assert!(help.contains("take-ownership --legacy-scsi-salt"));
-    assert!(help.contains("activate-locking-sp --legacy-scsi-salt"));
-    assert!(help.contains("enable-lr0-locking --legacy-scsi-salt"));
+    assert!(help.contains("take-ownership --device-serial-v1"));
+    assert!(help.contains("activate-locking-sp PROFILE"));
+    assert!(help.contains("enable-lr0-locking PROFILE"));
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert!(version.status.success());
     assert_eq!(
