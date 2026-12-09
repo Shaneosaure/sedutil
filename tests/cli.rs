@@ -9,6 +9,7 @@ fn version_and_help_work_without_a_device() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("inspect --json"));
     let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("list --json"));
     assert!(help.contains("inspect-locking --legacy-scsi-salt"));
     assert!(help.contains("provision-check --serial"));
     assert!(help.contains("psid-revert --dry-run"));
@@ -25,6 +26,7 @@ fn version_and_help_work_without_a_device() {
 fn destructive_commands_and_volume_paths_are_rejected_by_the_cli() {
     let exe = env!("CARGO_BIN_EXE_sedutil-rs");
     for args in [
+        &["list", "--json", r"\\.\PhysicalDrive0"][..],
         &["psid-revert", r"\\.\PhysicalDrive0"][..],
         &[
             "psid-revert",

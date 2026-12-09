@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+use sedutil_rs::windows::{self, DiskAddress};
+use sedutil_rs::{DiagnosticKind, Lr0Operation};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
 
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-mod diagnostics;
-#[cfg(any(test, all(windows, target_arch = "x86_64")))]
-mod opal;
-#[cfg(all(windows, target_arch = "x86_64"))]
-mod windows;
-
 const DEVICE_PREFIX: &str = r"\\.\PhysicalDrive";
-const USAGE: &str = r"Usage: sedutil-rs inspect --json \\.\PhysicalDriveN
+const USAGE: &str = r"Usage: sedutil-rs list --json
+       sedutil-rs inspect --json \\.\PhysicalDriveN
        sedutil-rs inspect-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--compat-rw-session]
        sedutil-rs inspect-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--range N] [--compat-rw-session]
        sedutil-rs provision-check --serial SERIAL --json \\.\PhysicalDriveN
@@ -30,6 +27,7 @@ before locking and unlock-lr0 brings it online after a verified unlock.";
 enum Action {
     Help,
     Version,
+    List,
     Inspect(u32),
     InspectLr0 {
         index: u32,
@@ -55,24 +53,12 @@ enum Action {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DiagnosticKind {
-    ProvisionCheck,
-    PsidRevertDryRun,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lr0Operation {
-    EnableLocking,
-    Lock,
-    Unlock,
-}
-
 fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
     match args {
         [] => Ok(Action::Help),
         [flag] if flag == "--help" || flag == "-h" => Ok(Action::Help),
         [flag] if flag == "--version" || flag == "-V" => Ok(Action::Version),
+        [cmd, json] if cmd == "list" && json == "--json" => Ok(Action::List),
         [cmd, flag, device] if cmd == "inspect" && flag == "--json" => {
             Ok(Action::Inspect(disk_index(device)?))
         }
@@ -234,8 +220,13 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         Action::Help => writeln!(out, "{USAGE}")?,
         Action::Version => writeln!(out, "sedutil-rs {}", env!("CARGO_PKG_VERSION"))?,
         #[cfg(all(windows, target_arch = "x86_64"))]
+        Action::List => {
+            serde_json::to_writer_pretty(&mut out, &windows::list_disks()?)?;
+            writeln!(out)?;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
         Action::Inspect(index) => {
-            let report = windows::inspect(format!("{DEVICE_PREFIX}{index}"))?;
+            let report = windows::inspect(&DiskAddress::physical(index))?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -245,11 +236,10 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             serial,
             compat_rw_session,
         } => {
-            let report = windows::inspect_lr0(
-                format!("{DEVICE_PREFIX}{index}"),
-                &serial,
-                compat_rw_session,
-            )?;
+            let address = DiskAddress::physical(index);
+            let report = windows::inspect_lr0(&address, &serial, compat_rw_session, || {
+                prompt_admin1("Read LR0", &address, &serial)
+            })?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -260,12 +250,11 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             compat_rw_session,
             range,
         } => {
-            let report = windows::inspect_locking(
-                format!("{DEVICE_PREFIX}{index}"),
-                &serial,
-                compat_rw_session,
-                range,
-            )?;
+            let address = DiskAddress::physical(index);
+            let report =
+                windows::inspect_locking(&address, &serial, compat_rw_session, range, || {
+                    prompt_admin1("Read locking ranges", &address, &serial)
+                })?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -275,7 +264,7 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             serial,
             kind,
         } => {
-            let report = windows::diagnose(format!("{DEVICE_PREFIX}{index}"), &serial, kind)?;
+            let report = windows::diagnose(&DiskAddress::physical(index), &serial, kind)?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
@@ -286,17 +275,22 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             operation,
             manage_mount,
         } => {
-            let report = windows::set_lr0(
-                format!("{DEVICE_PREFIX}{index}"),
-                &serial,
-                operation,
-                manage_mount,
-            )?;
+            let address = DiskAddress::physical(index);
+            let label = match operation {
+                Lr0Operation::EnableLocking => "Enable read and write locking for LR0",
+                Lr0Operation::Lock if manage_mount => "Take disk offline and lock LR0",
+                Lr0Operation::Lock => "Lock LR0",
+                Lr0Operation::Unlock => "Unlock LR0",
+            };
+            let report = windows::set_lr0(&address, &serial, operation, manage_mount, || {
+                prompt_admin1(label, &address, &serial)
+            })?;
             serde_json::to_writer_pretty(&mut out, &report)?;
             writeln!(out)?;
         }
         #[cfg(not(all(windows, target_arch = "x86_64")))]
-        Action::Inspect(_)
+        Action::List
+        | Action::Inspect(_)
         | Action::InspectLr0 { .. }
         | Action::InspectLocking { .. }
         | Action::Diagnose { .. }
@@ -305,6 +299,17 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn prompt_admin1(
+    action: &str,
+    address: &DiskAddress,
+    serial: &str,
+) -> windows::Result<zeroize::Zeroizing<String>> {
+    let path = address.physical_path();
+    let prompt = format!("{action}. Admin1 password for {path} (serial {serial}): ");
+    Ok(zeroize::Zeroizing::new(rpassword::prompt_password(prompt)?))
 }
 
 fn main() -> ExitCode {
