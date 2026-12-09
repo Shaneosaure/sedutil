@@ -7,9 +7,9 @@ use std::thread;
 use eframe::egui;
 use sedutil_rs::windows::{
     self, AuthenticatedReport, DiagnosticReport, DiskAddress, DiskInfo, Inventory, LockingReport,
-    SetLr0Report,
+    ProvisionReport, PsidRevertReport, SetLr0Report,
 };
-use sedutil_rs::{DiagnosticKind, Lr0Operation};
+use sedutil_rs::{DiagnosticKind, Lr0Operation, ProvisionStep};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -40,6 +40,8 @@ pub enum Operation {
     ReadLr0(bool),
     ReadRanges(Option<u16>, bool),
     Diagnose(DiagnosticKind),
+    Provision(ProvisionStep),
+    RevertPsid,
     Change(Lr0Operation, bool),
 }
 
@@ -54,6 +56,9 @@ impl Operation {
             Self::Diagnose(DiagnosticKind::PsidRevertDryRun) => {
                 "Prévisualiser la réinitialisation PSID"
             }
+            Self::Provision(ProvisionStep::TakeOwnership) => "Définir le mot de passe SID",
+            Self::Provision(ProvisionStep::ActivateLockingSp) => "Activer le Locking SP",
+            Self::RevertPsid => "Réinitialiser par PSID et effacer le disque",
             Self::Change(Lr0Operation::EnableLocking, _) => "Activer les verrous LR0",
             Self::Change(Lr0Operation::Lock, true) => "Verrouiller et démonter",
             Self::Change(Lr0Operation::Lock, false) => "Verrouiller LR0",
@@ -75,13 +80,20 @@ impl Operation {
     }
 
     pub fn changes_state(self) -> bool {
-        matches!(self, Self::Change(..))
+        matches!(
+            self,
+            Self::Change(..) | Self::Provision(_) | Self::RevertPsid
+        )
     }
 
     pub fn needs_password(self) -> bool {
         matches!(
             self,
-            Self::ReadLr0(_) | Self::ReadRanges(..) | Self::Change(..)
+            Self::ReadLr0(_)
+                | Self::ReadRanges(..)
+                | Self::Change(..)
+                | Self::Provision(_)
+                | Self::RevertPsid
         )
     }
 }
@@ -101,6 +113,8 @@ pub enum Output {
     Lr0(AuthenticatedReport),
     Ranges(LockingReport),
     Diagnostic(DiagnosticReport),
+    Provision(ProvisionReport),
+    Reverted(PsidRevertReport),
     Transition(SetLr0Report),
 }
 
@@ -111,6 +125,8 @@ impl Output {
             Self::Lr0(report) => serde_json::to_value(report),
             Self::Ranges(report) => serde_json::to_value(report),
             Self::Diagnostic(report) => serde_json::to_value(report),
+            Self::Provision(report) => serde_json::to_value(report),
+            Self::Reverted(report) => serde_json::to_value(report),
             Self::Transition(report) => serde_json::to_value(report),
         }
     }
@@ -168,7 +184,7 @@ fn run(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "disk serial number unavailable".into())
     };
-    let password = || password.ok_or_else(|| "Admin1 password unavailable".into());
+    let password = || password.ok_or_else(|| "Opal password unavailable".into());
     match operation {
         Operation::Inspect => {
             windows::inspect_disk(address, target.serial.as_deref()).map(Output::Inspection)
@@ -181,6 +197,12 @@ fn run(
         }
         Operation::Diagnose(kind) => {
             windows::diagnose(address, serial()?, kind).map(Output::Diagnostic)
+        }
+        Operation::Provision(step) => {
+            windows::provision(address, serial()?, step, password).map(Output::Provision)
+        }
+        Operation::RevertPsid => {
+            windows::revert_psid(address, serial()?, password).map(Output::Reverted)
         }
         Operation::Change(operation, manage_mount) => {
             windows::set_lr0(address, serial()?, operation, manage_mount, password)

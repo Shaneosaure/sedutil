@@ -23,3 +23,10 @@ pub enum Lr0Operation {
     Lock,
     Unlock,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProvisionStep {
+    TakeOwnership,
+    ActivateLockingSp,
+}

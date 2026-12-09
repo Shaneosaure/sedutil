@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::Lr0Operation;
 
+mod management;
+pub(super) use management::{provision, revert_psid};
+
 pub(super) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SM: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0xff];
@@ -275,18 +278,37 @@ fn open_session(
     password: Zeroizing<String>,
     salt: &[u8; 20],
 ) -> Result<Session> {
-    // The legacy C++ profile hashes at most 256 bytes. Reject longer input
-    // explicitly so a typo cannot silently authenticate a truncated secret.
+    let challenge = legacy_challenge(password, salt)?;
+    start_authenticated_session(
+        transport,
+        com_id,
+        host,
+        compat_rw_session,
+        LOCKING_SP,
+        Some((ADMIN1, &*challenge)),
+    )
+}
+
+fn legacy_challenge(password: Zeroizing<String>, salt: &[u8; 20]) -> Result<Zeroizing<[u8; 32]>> {
     if password.is_empty() || password.len() > 256 || password.as_bytes().contains(&0) {
-        return Err("Admin1 password must contain 1–256 UTF-8 bytes without NUL".into());
+        return Err("Opal password must contain 1–256 UTF-8 bytes without NUL".into());
     }
 
     let mut challenge = Zeroizing::new([0; 32]);
     pbkdf2::<Hmac<Sha1>>(password.as_bytes(), salt, 75_000, &mut *challenge)
-        .map_err(|_| "unable to initialize the legacy Admin1 derivation")?;
-    drop(password);
-    let request = start_session(com_id, host, compat_rw_session, &challenge);
-    drop(challenge);
+        .map_err(|_| "unable to initialize the legacy Opal derivation")?;
+    Ok(challenge)
+}
+
+fn start_authenticated_session(
+    transport: &mut impl Transport,
+    com_id: u16,
+    host: u32,
+    write: bool,
+    sp: [u8; 8],
+    authentication: Option<([u8; 8], &[u8])>,
+) -> Result<Session> {
+    let request = start_session(com_id, host, write, sp, authentication);
     transport
         .send(com_id, &request)
         .map_err(|e| format!("StartSession send: {e}"))?;
@@ -363,7 +385,15 @@ fn close_session(transport: &mut impl Transport, com_id: u16, session: Session) 
 
 // Poll IF-RECV only. An OUT request, including StartSession, is never retried.
 fn receive(transport: &mut impl Transport, com_id: u16) -> Result<Zeroizing<Vec<u8>>> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    receive_with_timeout(transport, com_id, Duration::from_secs(2))
+}
+
+fn receive_with_timeout(
+    transport: &mut impl Transport,
+    com_id: u16,
+    timeout: Duration,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let deadline = Instant::now() + timeout;
     loop {
         thread::sleep(Duration::from_millis(25));
         let reply = Zeroizing::new(transport.receive(com_id)?);
@@ -384,20 +414,27 @@ fn receive(transport: &mut impl Transport, com_id: u16) -> Result<Zeroizing<Vec<
 fn start_session(
     com_id: u16,
     host: u32,
-    compat_rw_session: bool,
-    challenge: &[u8; 32],
+    write: bool,
+    sp: [u8; 8],
+    authentication: Option<([u8; 8], &[u8])>,
 ) -> Zeroizing<[u8; OUT_LEN]> {
-    // Sized to prevent reallocation while the authentication material is present.
-    let mut args = Zeroizing::new(Vec::with_capacity(96));
+    let mut args = Zeroizing::new(Vec::with_capacity(
+        64 + authentication.map_or(0, |(_, pin)| pin.len()),
+    ));
     call(&mut args, SM, START_SESSION);
     args.extend_from_slice(&[LIST, 0x84]);
     args.extend_from_slice(&host.to_be_bytes());
-    uid(&mut args, LOCKING_SP);
-    args.extend_from_slice(&[u8::from(compat_rw_session), NAME, 0, 0xd0, 32]); // Write, HostChallenge
-    args.extend_from_slice(challenge);
-    args.extend_from_slice(&[END_NAME, NAME, 3]); // HostSigningAuthority
-    uid(&mut args, ADMIN1);
-    args.extend_from_slice(&[END_NAME, END_LIST]);
+    uid(&mut args, sp);
+    args.push(u8::from(write));
+    if let Some((authority, challenge)) = authentication {
+        let length = u8::try_from(challenge.len()).expect("validated Opal challenge");
+        args.extend_from_slice(&[NAME, 0, 0xd0, length]);
+        args.extend_from_slice(challenge);
+        args.extend_from_slice(&[END_NAME, NAME, 3]);
+        uid(&mut args, authority);
+        args.push(END_NAME);
+    }
+    args.push(END_LIST);
     args.extend_from_slice(&STATUS_TRAILER);
     frame(com_id, Session::default(), &args)
 }
@@ -733,6 +770,130 @@ mod tests {
         frame(COM_ID, Session::default(), &payload).to_vec()
     }
 
+    #[test]
+    fn ownership_reads_msid_then_sends_one_sid_set() {
+        use crate::ProvisionStep;
+
+        let close = frame(COM_ID, SESSION, &[END_SESSION]).to_vec();
+        let mut msid = vec![LIST, LIST, NAME, 3, 0xa4];
+        msid.extend_from_slice(b"msid");
+        msid.extend_from_slice(&[END_NAME, END_LIST, END_LIST]);
+        msid.extend_from_slice(&STATUS_TRAILER);
+        let mut lifecycle = vec![LIST, LIST, NAME, 6, 8, END_NAME, END_LIST, END_LIST];
+        lifecycle.extend_from_slice(&STATUS_TRAILER);
+        let mut ack = vec![LIST, END_LIST];
+        ack.extend_from_slice(&STATUS_TRAILER);
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &msid).to_vec(),
+                close.clone(),
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &lifecycle).to_vec(),
+                frame(COM_ID, SESSION, &ack).to_vec(),
+                close,
+            ]
+            .into(),
+            ..Default::default()
+        };
+        provision(
+            &mut sim,
+            COM_ID,
+            HOST,
+            ProvisionStep::TakeOwnership,
+            Zeroizing::new("new password".into()),
+            &SALT,
+        )
+        .unwrap();
+        assert_eq!(sim.sent.len(), 7);
+        assert!(sim.sent[3].windows(4).any(|bytes| bytes == b"msid"));
+        assert_eq!(&sim.sent[5][HEADER + 11..HEADER + 19], &SET);
+        assert!(
+            !sim.sent
+                .iter()
+                .any(|packet| packet.windows(12).any(|bytes| bytes == b"new password"))
+        );
+    }
+
+    #[test]
+    fn activation_does_not_send_another_command_when_the_reply_is_missing() {
+        use crate::ProvisionStep;
+
+        let mut lifecycle = vec![LIST, LIST, NAME, 6, 8, END_NAME, END_LIST, END_LIST];
+        lifecycle.extend_from_slice(&STATUS_TRAILER);
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &lifecycle).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let error = provision(
+            &mut sim,
+            COM_ID,
+            HOST,
+            ProvisionStep::ActivateLockingSp,
+            Zeroizing::new("password".into()),
+            &SALT,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Outcome uncertain"));
+        assert_eq!(sim.sent.len(), 3);
+        assert_eq!(
+            &sim.sent[2][HEADER + 11..HEADER + 19],
+            &[0, 0, 0, 6, 0, 0, 2, 3]
+        );
+    }
+
+    #[test]
+    fn psid_revert_sends_one_revert_and_does_not_close_the_aborted_session() {
+        let mut ack = vec![LIST, END_LIST];
+        ack.extend_from_slice(&STATUS_TRAILER);
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &ack).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        revert_psid(
+            &mut sim,
+            COM_ID,
+            HOST,
+            Zeroizing::new("EXAMPLE0123456789".into()),
+        )
+        .unwrap();
+        assert_eq!(sim.sent.len(), 2);
+        assert_eq!(
+            &sim.sent[1][HEADER + 11..HEADER + 19],
+            &[0, 0, 0, 6, 0, 0, 2, 2]
+        );
+        assert!(
+            sim.sent[0]
+                .windows(17)
+                .any(|bytes| bytes == b"EXAMPLE0123456789")
+        );
+        assert!(
+            sim.sent[0]
+                .windows(8)
+                .any(|bytes| bytes == [0, 0, 0, 9, 0, 1, 0xff, 1])
+        );
+    }
+
+    #[test]
+    fn rejected_psid_never_sends_revert() {
+        let mut rejected = vec![LIST, END_LIST];
+        rejected.extend_from_slice(&[END_DATA, LIST, 1, 0, 0, END_LIST]);
+        let mut sim = Sim {
+            received: [frame(COM_ID, Session::default(), &rejected).to_vec()].into(),
+            ..Default::default()
+        };
+        assert!(revert_psid(&mut sim, COM_ID, HOST, Zeroizing::new("invalid".into())).is_err());
+        assert_eq!(sim.sent.len(), 1);
+    }
+
     fn lr0_reply() -> Vec<u8> {
         lr0_reply_with_flags([1, 1], [1, 0])
     }
@@ -1005,8 +1166,9 @@ mod tests {
 
     #[test]
     fn rw_compatibility_changes_only_the_session_write_flag() {
-        let read_only = start_session(COM_ID, HOST, false, &[0; 32]);
-        let read_write = start_session(COM_ID, HOST, true, &[0; 32]);
+        let auth = Some((ADMIN1, &[0; 32][..]));
+        let read_only = start_session(COM_ID, HOST, false, LOCKING_SP, auth);
+        let read_write = start_session(COM_ID, HOST, true, LOCKING_SP, auth);
         let changes: Vec<_> = read_only
             .iter()
             .zip(read_write.iter())

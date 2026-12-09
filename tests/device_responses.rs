@@ -114,6 +114,28 @@ fn discovery_with_descriptors(descriptors: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn decodes_geometry_and_datastore_without_assuming_the_vendor() {
+    let mut descriptors = vec![0, 3, 0x10, 28, 1, 0, 0, 0, 0, 0, 0, 0];
+    descriptors.extend_from_slice(&4096u32.to_be_bytes());
+    descriptors.extend_from_slice(&128u64.to_be_bytes());
+    descriptors.extend_from_slice(&7u64.to_be_bytes());
+    descriptors.extend_from_slice(&[2, 2, 0x10, 12, 0, 0, 0, 9]);
+    descriptors.extend_from_slice(&1_048_576u32.to_be_bytes());
+    descriptors.extend_from_slice(&16u32.to_be_bytes());
+    let parsed = Discovery::parse(&discovery_with_descriptors(&descriptors)).unwrap();
+    let geometry = parsed.geometry.unwrap();
+    assert!(geometry.alignment_required);
+    assert_eq!(geometry.logical_block_size, 4096);
+    assert_eq!(geometry.alignment_granularity, 128);
+    assert_eq!(geometry.lowest_aligned_lba, 7);
+    let datastore = parsed.datastore.unwrap();
+    assert_eq!(datastore.max_tables, 9);
+    assert_eq!(datastore.max_total_table_size, 1_048_576);
+    assert_eq!(datastore.table_size_alignment, 16);
+    assert!(Discovery::parse(&discovery_with_descriptors(&[0, 3, 0x10, 4, 0, 0, 0, 0])).is_err());
+}
+
+#[test]
 fn decodes_block_sid_v1_and_v2_without_changing_the_other_fields() {
     let baseline = Discovery::parse(DISCOVERY).unwrap();
     assert!(

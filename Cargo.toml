@@ -4,7 +4,7 @@ default-members = ["."]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.1.0-alpha.8"
+version = "0.1.0-beta.1"
 
 [package]
 name = "sedutil-rs"

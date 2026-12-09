@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "sedutil-rs"
-version = "0.1.0-alpha.8"
+version = "0.1.0-beta.1"
 dependencies = [
  "hmac",
  "pbkdf2",

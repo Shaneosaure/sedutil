@@ -44,7 +44,11 @@ struct Prompt {
     target: Target,
     operation: Operation,
     password: Zeroizing<String>,
-    legacy_profile: bool,
+    password_confirmation: Zeroizing<String>,
+    show_password: bool,
+    show_confirmation: bool,
+    show_serial: bool,
+    serial_confirmation: String,
     focus_password: bool,
 }
 
@@ -96,6 +100,7 @@ pub struct App {
     inventory: Option<Inventory>,
     inventory_error: Option<String>,
     selected: Option<Target>,
+    show_serial: bool,
     details: Details,
     tab: Tab,
     manage_mount: bool,
@@ -129,6 +134,7 @@ impl App {
             inventory: None,
             inventory_error: None,
             selected: None,
+            show_serial: false,
             details: Details::default(),
             tab: Tab::Overview,
             manage_mount: true,
@@ -179,6 +185,7 @@ impl App {
     fn select(&mut self, target: Option<Target>) {
         if target != self.selected {
             self.selected = target;
+            self.show_serial = false;
             self.details = Details::default();
             self.manage_mount = true;
             self.feedback = None;
@@ -203,7 +210,11 @@ impl App {
                 target,
                 operation,
                 password: Zeroizing::new(String::new()),
-                legacy_profile: false,
+                password_confirmation: Zeroizing::new(String::new()),
+                show_password: false,
+                show_confirmation: false,
+                show_serial: false,
+                serial_confirmation: String::new(),
                 focus_password: true,
             });
         } else {
@@ -265,6 +276,7 @@ impl App {
         if self.notifications.try_recv().is_ok() {
             self.refresh_at = Some(Instant::now() + Duration::from_millis(300));
             self.prompt = None;
+            self.show_serial = false;
             self.details.invalidate_observations();
         }
         loop {
@@ -334,6 +346,11 @@ impl App {
                                 Output::Diagnostic(_) => {
                                     ("Diagnostic disponible".to_owned(), false)
                                 }
+                                Output::Provision(_) => ("État Opal vérifié".to_owned(), false),
+                                Output::Reverted(_) => (
+                                    "État d’usine Opal vérifié · disque hors ligne".to_owned(),
+                                    false,
+                                ),
                                 Output::Transition(report) if !report.transition.changed => {
                                     ("LR0 était déjà dans l’état demandé".to_owned(), false)
                                 }
@@ -431,6 +448,10 @@ impl App {
             }
             Output::Diagnostic(report) => {
                 self.details.diagnostic = Some(report.diagnostic);
+                self.tab = Tab::Overview;
+            }
+            Output::Provision(_) | Output::Reverted(_) => {
+                self.details.invalidate_observations();
                 self.tab = Tab::Overview;
             }
             Output::Transition(report) => {

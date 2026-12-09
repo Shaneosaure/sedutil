@@ -2,7 +2,7 @@
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 use sedutil_rs::windows::{self, DiskAddress};
-use sedutil_rs::{DiagnosticKind, Lr0Operation};
+use sedutil_rs::{DiagnosticKind, Lr0Operation, ProvisionStep};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -13,13 +13,16 @@ const USAGE: &str = r"Usage: sedutil-rs list --json
        sedutil-rs inspect-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--compat-rw-session]
        sedutil-rs inspect-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--range N] [--compat-rw-session]
        sedutil-rs provision-check --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs take-ownership --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs activate-locking-sp --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs psid-revert --dry-run --serial SERIAL --json \\.\PhysicalDriveN
+       sedutil-rs psid-revert --confirm-erase --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs enable-lr0-locking --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN
        sedutil-rs unlock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-mount]
        sedutil-rs lock-lr0 --legacy-scsi-salt --serial SERIAL --json \\.\PhysicalDriveN [--no-auto-unmount]
        sedutil-rs --version
 
-Inspect a USB/SCSI disk or change its global locking range state on Windows x64.
+Inspect USB/SCSI and NVMe disks on Windows x64. LR0 operations use USB/SCSI.
 Run from an elevated terminal. By default, lock-lr0 takes the disk offline
 before locking and unlock-lr0 brings it online after a verified unlock.";
 
@@ -44,6 +47,15 @@ enum Action {
         index: u32,
         serial: String,
         kind: DiagnosticKind,
+    },
+    Provision {
+        index: u32,
+        serial: String,
+        step: ProvisionStep,
+    },
+    RevertPsid {
+        index: u32,
+        serial: String,
     },
     SetLr0 {
         index: u32,
@@ -81,6 +93,33 @@ fn parse_args(args: &[OsString]) -> Result<Action, &'static str> {
                 index: disk_index(device)?,
                 serial: disk_serial(serial)?,
                 kind: DiagnosticKind::PsidRevertDryRun,
+            })
+        }
+        [cmd, confirm, serial_flag, serial, json, device]
+            if cmd == "psid-revert"
+                && confirm == "--confirm-erase"
+                && serial_flag == "--serial"
+                && json == "--json" =>
+        {
+            Ok(Action::RevertPsid {
+                index: disk_index(device)?,
+                serial: disk_serial(serial)?,
+            })
+        }
+        [cmd, profile, serial_flag, serial, json, device]
+            if (cmd == "take-ownership" || cmd == "activate-locking-sp")
+                && profile == "--legacy-scsi-salt"
+                && serial_flag == "--serial"
+                && json == "--json" =>
+        {
+            Ok(Action::Provision {
+                index: disk_index(device)?,
+                serial: disk_serial(serial)?,
+                step: if cmd == "take-ownership" {
+                    ProvisionStep::TakeOwnership
+                } else {
+                    ProvisionStep::ActivateLockingSp
+                },
             })
         }
         [cmd, profile, serial_flag, serial, json, device]
@@ -269,6 +308,57 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
             writeln!(out)?;
         }
         #[cfg(all(windows, target_arch = "x86_64"))]
+        Action::Provision {
+            index,
+            serial,
+            step,
+        } => {
+            use zeroize::Zeroizing;
+            let address = DiskAddress::physical(index);
+            let report = windows::provision(&address, &serial, step, || {
+                let path = address.physical_path();
+                let label = match step {
+                    ProvisionStep::TakeOwnership => "New SID password",
+                    ProvisionStep::ActivateLockingSp => {
+                        "Current SID password to activate the Locking SP"
+                    }
+                };
+                let password = Zeroizing::new(rpassword::prompt_password(format!(
+                    "{label} for {path} (serial {serial}): "
+                ))?);
+                if step == ProvisionStep::TakeOwnership {
+                    let confirmation = Zeroizing::new(rpassword::prompt_password(
+                        "Confirm the new SID password: ",
+                    )?);
+                    if *password != *confirmation {
+                        return Err("SID passwords do not match".into());
+                    }
+                }
+                Ok(password)
+            })?;
+            serde_json::to_writer_pretty(&mut out, &report)?;
+            writeln!(out)?;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        Action::RevertPsid { index, serial } => {
+            use zeroize::Zeroizing;
+            let address = DiskAddress::physical(index);
+            let report = windows::revert_psid(&address, &serial, || {
+                let path = address.physical_path();
+                let confirmation = rpassword::prompt_password(format!(
+                    "PSID Revert permanently erases data on {path}. Type its serial ({serial}) to confirm: "
+                ))?;
+                if confirmation != serial {
+                    return Err("disk serial confirmation did not match".into());
+                }
+                Ok(Zeroizing::new(rpassword::prompt_password(
+                    "PSID printed on the disk: ",
+                )?))
+            })?;
+            serde_json::to_writer_pretty(&mut out, &report)?;
+            writeln!(out)?;
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
         Action::SetLr0 {
             index,
             serial,
@@ -294,8 +384,10 @@ fn run(action: Action) -> Result<(), Box<dyn std::error::Error>> {
         | Action::InspectLr0 { .. }
         | Action::InspectLocking { .. }
         | Action::Diagnose { .. }
+        | Action::Provision { .. }
+        | Action::RevertPsid { .. }
         | Action::SetLr0 { .. } => {
-            return Err("USB/SCSI inspection requires Windows x64".into());
+            return Err("disk operations require Windows x64".into());
         }
     }
     Ok(())

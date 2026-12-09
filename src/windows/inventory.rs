@@ -91,7 +91,7 @@ impl ProbeStatus {
     }
 }
 
-/// Enumerate Windows disk interfaces and run Discovery 0 on USB/SCSI disks.
+/// Enumerate Windows disk interfaces and run Discovery 0 on USB/SCSI and NVMe disks.
 /// A failed probe is reported separately from a successful probe without Opal.
 pub fn list_disks() -> Result<Inventory> {
     let mut disks = Vec::new();
@@ -111,7 +111,7 @@ pub fn list_disks() -> Result<Inventory> {
     })
 }
 
-/// Refresh metadata and, for USB/SCSI, the read-only Opal probe of a listed disk.
+/// Refresh metadata and, where supported, the read-only Opal probe of a listed disk.
 pub fn inspect_disk(address: &DiskAddress, serial: Option<&str>) -> Result<DiskInfo> {
     let path = address
         .interface
@@ -178,9 +178,9 @@ fn disk_info(path: OsString) -> Result<DiskInfo> {
     .unwrap_or(info.model);
     info.serial_number = serial_number(&descriptor).ok().flatten();
     drop(file);
-    if bus == BUS_USB {
+    if matches!(bus, BUS_USB | BUS_NVME) {
         info.probe = match inspect(&info.address) {
-            Ok(report) if report.serial_number == info.serial_number => {
+            Ok(report) if report.serial_number == info.serial_number && report.bus == info.bus => {
                 ProbeStatus::from_report(report)
             }
             Ok(_) => ProbeStatus::ProbeUnavailable {
@@ -367,7 +367,7 @@ mod tests {
             product_id: "Lab SSD".into(),
             firmware_revision: String::new(),
             serial_number: Some("LAB-4".into()),
-            legacy_scsi_salt_hex: String::new(),
+            legacy_scsi_salt_hex: Some(String::new()),
             discovery: Discovery::parse(include_bytes!("../../tests/fixtures/discovery.bin"))
                 .unwrap(),
         };

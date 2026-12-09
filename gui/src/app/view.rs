@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2,
 };
 use sedutil_rs::windows::{Diagnostic, DiskInfo, LockingRange, ProbeStatus, Report};
-use sedutil_rs::{DiagnosticKind, Lr0Operation};
+use sedutil_rs::{DiagnosticKind, Lr0Operation, ProvisionStep};
 
 const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 29);
 const RAIL: Color32 = Color32::from_rgb(20, 29, 42);
@@ -89,6 +89,7 @@ impl App {
                     .clicked()
                 {
                     self.prompt = None;
+                    self.show_serial = false;
                     self.details.invalidate_observations();
                     self.feedback = None;
                     self.refresh_at = None;
@@ -167,7 +168,7 @@ impl App {
         });
         if let Some(disk) = disk {
             ui.label(RichText::new(disk_name(disk)).size(29.0).strong());
-            ui.label(RichText::new(disk_summary(disk)).color(MUTED));
+            disk_summary(ui, disk, &mut self.show_serial);
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -201,7 +202,7 @@ impl App {
                     Tab::Overview => {
                         overview(ui, disk, &self.details, &mut self.manage_mount, ready)
                     }
-                    Tab::Inspection => inspection(ui, disk, ready),
+                    Tab::Inspection => inspection(ui, disk, &mut self.show_serial, ready),
                     Tab::Ranges => ranges(ui, disk, &mut self.details, ready),
                     Tab::Journal => None,
                 }
@@ -266,7 +267,7 @@ fn disk_name(disk: &DiskInfo) -> &str {
         .unwrap_or(&disk.model)
 }
 
-fn disk_summary(disk: &DiskInfo) -> String {
+fn disk_summary(ui: &mut Ui, disk: &DiskInfo, show_serial: &mut bool) {
     let size = disk.size_bytes.map_or_else(
         || "Capacité indisponible".to_owned(),
         |bytes| {
@@ -277,25 +278,33 @@ fn disk_summary(disk: &DiskInfo) -> String {
             }
         },
     );
-    let serial = disk.serial_number.as_deref().map_or_else(
-        || "Série indisponible".into(),
-        |serial| {
-            let tail: String = serial
-                .chars()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("…{tail}")
-        },
-    );
-    format!(
-        "Disque {} · {size} · {} · {serial}",
-        disk.address.number(),
-        disk.bus
-    )
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Disque {} · {size} · {}",
+                disk.address.number(),
+                disk.bus
+            ))
+            .color(MUTED),
+        );
+        if let Some(serial) = disk.serial_number.as_deref() {
+            let shown = if *show_serial {
+                serial.to_owned()
+            } else {
+                let count = serial.chars().count();
+                let masked = count.saturating_sub(6).max(1);
+                let tail = serial
+                    .char_indices()
+                    .nth(masked)
+                    .map_or("", |(start, _)| &serial[start..]);
+                format!("…{tail}")
+            };
+            ui.label(RichText::new(format!("· Série Windows {shown}")).color(MUTED));
+            visibility_button(ui, show_serial, "le numéro de série Windows");
+        } else {
+            ui.label(RichText::new("· Série Windows indisponible").color(MUTED));
+        }
+    });
 }
 
 fn probe_status(probe: &ProbeStatus) -> (&'static str, Color32) {
@@ -338,7 +347,9 @@ fn last_lr0_state(lr0: Option<LockingRange>) -> (&'static str, Color32) {
 }
 
 fn authentication_blocker(disk: &DiskInfo) -> Option<&'static str> {
-    if disk.serial_number.is_none() {
+    if let Some(reason) = transport_blocker(disk) {
+        Some(reason)
+    } else if disk.serial_number.is_none() {
         Some("Le numéro de série du disque est indisponible.")
     } else if !disk
         .probe
@@ -352,10 +363,10 @@ fn authentication_blocker(disk: &DiskInfo) -> Option<&'static str> {
 }
 
 fn transport_blocker(disk: &DiskInfo) -> Option<&'static str> {
-    if disk.bus == "USB" {
-        None
-    } else {
-        Some("Le transport Opal disponible utilise USB / SCSI.")
+    match disk.bus {
+        "USB" => None,
+        "NVMe" => Some("NVMe : détection Opal uniquement."),
+        _ => Some("Les opérations Opal utilisent USB / SCSI."),
     }
 }
 
@@ -408,9 +419,15 @@ fn overview(
             });
         }
         ui.label(RichText::new(summary).color(MUTED));
+        if let Some(step) = provisioning_hint(report, details.lr0) {
+            ui.label(RichText::new(step).color(ACCENT));
+        }
     }
     if let Some(diagnostic) = &details.diagnostic {
         show_diagnostic(ui, diagnostic);
+    }
+    if disk.bus == "NVMe" {
+        ui.label(RichText::new("NVMe · Détection Opal uniquement").color(MUTED));
     }
     if matches!(disk.probe, ProbeStatus::TransportUnsupported) {
         ui.label(RichText::new("Les actions Opal sont disponibles sur USB / SCSI. Le bouton Inspecter affiche les informations Windows de ce disque.").color(MUTED));
@@ -487,22 +504,84 @@ fn overview(
             intent = Some(Intent::Export);
         }
     });
+    if disk.bus == "USB" {
+        egui::CollapsingHeader::new("Provisionnement Opal").show(ui, |ui| {
+            for step in [
+                ProvisionStep::TakeOwnership,
+                ProvisionStep::ActivateLockingSp,
+            ] {
+                let operation = Operation::Provision(step);
+                let reason = diagnostic.or_else(|| {
+                    let eligible = disk
+                        .probe
+                        .report()
+                        .is_some_and(|report| report.provision_available(step));
+                    (!eligible).then_some(match step {
+                        ProvisionStep::TakeOwnership => {
+                            "Exige un SID d’usine utilisable et un Locking SP inactif."
+                        }
+                        ProvisionStep::ActivateLockingSp => {
+                            "Exige un SID déjà configuré et un Locking SP inactif."
+                        }
+                    })
+                });
+                if action(ui, operation.label(), reason, false) {
+                    intent = Some(Intent::Device(operation));
+                }
+            }
+        });
+    }
     egui::CollapsingHeader::new("Récupération").show(ui, |ui| {
         let preview = Operation::Diagnose(DiagnosticKind::PsidRevertDryRun);
         if action(ui, preview.label(), diagnostic, false) {
             intent = Some(Intent::Device(preview));
         }
+        let revert = Operation::RevertPsid;
+        let blocked = diagnostic
+            .or_else(|| {
+                (!disk
+                    .probe
+                    .report()
+                    .is_some_and(Report::psid_revert_available))
+                .then_some("Les contrôles Discovery 0 doivent réussir.")
+            })
+            .or_else(|| {
+                (disk.windows_offline != Some(true)).then_some(
+                    "Mettez ce disque hors ligne dans Windows avant la réinitialisation.",
+                )
+            });
+        if action(ui, revert.label(), blocked, false) {
+            intent = Some(Intent::Device(revert));
+        }
     });
     intent
 }
 
-fn inspection(ui: &mut Ui, disk: &DiskInfo, ready: bool) -> Option<Intent> {
+fn provisioning_hint(report: &Report, lr0: Option<LockingRange>) -> Option<&'static str> {
+    if report.provision_available(ProvisionStep::TakeOwnership) {
+        Some("Étape 1 sur 3 · Dans Provisionnement Opal, définissez le mot de passe SID.")
+    } else if report.provision_available(ProvisionStep::ActivateLockingSp) {
+        Some("Étape 2 sur 3 · Activez le Locking SP avec le mot de passe SID actuel.")
+    } else if report.admin1_available() {
+        match lr0 {
+            Some(state) if !state.read_lock_enabled || !state.write_lock_enabled => Some(
+                "Étape 3 sur 3 · Activez les verrous LR0. Le premier mot de passe Admin1 est celui du SID à l’activation.",
+            ),
+            None => Some("Dans Plages Opal, lisez LR0 pour vérifier si ses verrous sont activés."),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn inspection(ui: &mut Ui, disk: &DiskInfo, show_serial: &mut bool, ready: bool) -> Option<Intent> {
     let (status, color) = probe_status(&disk.probe);
     let mut intent = None;
     card().show(ui, |ui| {
         ui.heading("Informations du disque");
         ui.monospace(&disk.device);
-        ui.label(disk_summary(disk));
+        disk_summary(ui, disk, show_serial);
         ui.colored_label(color, status);
         match &disk.probe {
             ProbeStatus::ProbeUnavailable { error } => {
@@ -551,14 +630,43 @@ fn discovery_details(ui: &mut Ui, report: &Report) {
                     opal.base_com_id, opal.number_of_com_ids
                 ));
                 ui.end_row();
+                ui.label("Autorités de verrouillage");
+                ui.label(format!(
+                    "{} admin · {} utilisateur",
+                    opal.locking_admin_authorities, opal.locking_user_authorities
+                ));
+                ui.end_row();
             }
             if let Some(tper) = &discovery.tper {
                 ui.label("TPer synchrone");
                 ui.label(yes_no(tper.sync));
                 ui.end_row();
             }
+            if let Some(geometry) = &discovery.geometry {
+                ui.label("Bloc logique");
+                ui.label(format!("{} octets", geometry.logical_block_size));
+                ui.end_row();
+                ui.label("Alignement des plages");
+                ui.label(if geometry.alignment_required {
+                    format!(
+                        "{} blocs · premier LBA {}",
+                        geometry.alignment_granularity, geometry.lowest_aligned_lba
+                    )
+                } else {
+                    "Libre".to_owned()
+                });
+                ui.end_row();
+            }
+            if let Some(datastore) = &discovery.datastore {
+                ui.label("DataStore");
+                ui.label(format!(
+                    "{} tables · {} octets au total",
+                    datastore.max_tables, datastore.max_total_table_size
+                ));
+                ui.end_row();
+            }
             if let Some(locking) = &discovery.locking {
-                ui.label("Chiffrement du support");
+                ui.label("Chiffrement matériel annoncé");
                 ui.label(yes_no(locking.media_encryption));
                 ui.end_row();
                 ui.label("Verrouillage du disque");
@@ -622,6 +730,7 @@ fn show_diagnostic(ui: &mut Ui, diagnostic: &Diagnostic) {
                 "sid_differs_from_msid" => "Le SID diffère du MSID.",
                 "sid_authentication_blocked" => "Authentification SID bloquée.",
                 "block_sid_state_unavailable" => "État Block SID indisponible.",
+                "initial_sid_pin_vendor_specific" => "Le PIN SID initial est propre au fabricant.",
                 other => other,
             };
             ui.colored_label(AMBER, text);
@@ -755,41 +864,148 @@ fn credential_dialog(ui: &mut Ui, disk: &DiskInfo, prompt: &mut Prompt) -> (bool
     ui.set_width(450.0);
     ui.heading(prompt.operation.label());
     ui.label(RichText::new(disk_name(disk)).size(17.0).strong());
-    ui.label(RichText::new(disk_summary(disk)).color(MUTED));
+    disk_summary(ui, disk, &mut prompt.show_serial);
     if matches!(prompt.operation, Operation::Change(Lr0Operation::Lock, _)) {
         ui.colored_label(AMBER, "Fermez les fichiers ouverts sur ce disque.");
     }
-    ui.checkbox(
-        &mut prompt.legacy_profile,
-        "Utiliser le profil SCSI historique de ce disque",
-    );
-    let label = ui.label("Mot de passe Admin1");
-    let mut edit = egui::TextEdit::singleline(&mut *prompt.password)
-        .password(true)
-        .desired_width(ui.available_width())
-        .char_limit(256)
-        .show(ui);
-    let response = edit.response.response.labelled_by(label.id);
-    // TextEdit saves text in its undo state even in password mode.
-    edit.state.clear_undoer();
+    let revert = prompt.operation == Operation::RevertPsid;
+    if revert {
+        ui.colored_label(
+            AMBER,
+            "Cette opération efface les données du disque de façon irréversible.",
+        );
+        let label = ui.label("Saisissez le numéro de série Windows complet");
+        ui.label(RichText::new("L’œil ci-dessus affiche le numéro à recopier. L’ordre des caractères peut différer sur l’étiquette.").color(MUTED));
+        ui.add(egui::TextEdit::singleline(&mut prompt.serial_confirmation).char_limit(256))
+            .labelled_by(label.id);
+    } else {
+        ui.label(RichText::new("Profil d’authentification · SCSI historique").color(MUTED));
+    }
+    let label = match prompt.operation {
+        Operation::Provision(ProvisionStep::TakeOwnership) => "Nouveau mot de passe SID",
+        Operation::Provision(ProvisionStep::ActivateLockingSp) => "Mot de passe SID actuel",
+        Operation::RevertPsid => "PSID imprimé sur le disque",
+        _ => "Mot de passe Admin1",
+    };
+    let response = password_field(ui, label, &mut prompt.password, &mut prompt.show_password);
     if prompt.focus_password {
         response.request_focus();
         prompt.focus_password = false;
     }
-    let valid = !prompt.password.is_empty()
-        && prompt.password.len() <= 256
-        && !prompt.password.as_bytes().contains(&0);
+    let valid = if revert {
+        (1..=64).contains(&prompt.password.len())
+            && prompt.password.bytes().all(|byte| byte.is_ascii_graphic())
+    } else {
+        !prompt.password.is_empty()
+            && prompt.password.len() <= 256
+            && !prompt.password.as_bytes().contains(&0)
+    };
     if !valid && !prompt.password.is_empty() {
-        ui.colored_label(AMBER, "Le mot de passe doit tenir dans 256 octets UTF-8.");
+        ui.colored_label(
+            AMBER,
+            if revert {
+                "Saisissez le PSID sans espaces."
+            } else {
+                "Le mot de passe doit tenir dans 256 octets UTF-8."
+            },
+        );
+    }
+    let confirmed = if prompt.operation == Operation::Provision(ProvisionStep::TakeOwnership) {
+        password_field(
+            ui,
+            "Confirmer le nouveau mot de passe SID",
+            &mut prompt.password_confirmation,
+            &mut prompt.show_confirmation,
+        );
+        if !prompt.password_confirmation.is_empty()
+            && prompt.password != prompt.password_confirmation
+        {
+            ui.colored_label(AMBER, "Les deux mots de passe diffèrent.");
+        }
+        prompt.password == prompt.password_confirmation
+    } else {
+        true
+    };
+    let serial_confirmed =
+        !revert || prompt.target.serial.as_deref() == Some(prompt.serial_confirmation.as_str());
+    if !serial_confirmed && !prompt.serial_confirmation.is_empty() {
+        ui.colored_label(AMBER, "Le numéro saisi diffère du numéro de série Windows.");
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let confirm = ui
             .add_enabled(
-                valid && prompt.legacy_profile,
+                valid && confirmed && serial_confirmed,
                 egui::Button::new(prompt.operation.label()).fill(PRIMARY),
             )
             .clicked();
         (confirm, ui.button("Annuler").clicked())
     })
     .inner
+}
+
+fn password_field(
+    ui: &mut Ui,
+    label: &str,
+    password: &mut String,
+    visible: &mut bool,
+) -> egui::Response {
+    let label_id = ui.label(label).id;
+    ui.horizontal(|ui| {
+        let text_width = ui.available_width() - VISIBILITY_WIDTH - ui.spacing().item_spacing.x;
+        let mut edit = egui::TextEdit::singleline(password)
+            .password(!*visible)
+            .desired_width(text_width.max(0.0))
+            .char_limit(256)
+            .show(ui);
+        // TextEdit saves text in its undo state even in password mode.
+        edit.state.clear_undoer();
+        if visibility_button(ui, visible, label) {
+            edit.response.response.request_focus();
+        }
+        edit.response.response.labelled_by(label_id)
+    })
+    .inner
+}
+
+const VISIBILITY_WIDTH: f32 = 34.0;
+
+fn visibility_button(ui: &mut Ui, visible: &mut bool, field: &str) -> bool {
+    let label = format!(
+        "{} · {field}",
+        if *visible { "Masquer" } else { "Afficher" }
+    );
+    let response = ui.add_sized(
+        Vec2::new(VISIBILITY_WIDTH, ui.spacing().interact_size.y),
+        egui::Button::new("").selected(*visible),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
+    let color = ui.style().interact(&response).fg_stroke.color;
+    let stroke = Stroke::new(1.4, color);
+    let center = response.rect.center();
+    let left = center - Vec2::new(8.0, 0.0);
+    let right = center + Vec2::new(8.0, 0.0);
+    for height in [-9.0, 9.0] {
+        ui.painter()
+            .add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+                [left, center + Vec2::new(0.0, height), right],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+    }
+    ui.painter().circle_stroke(center, 2.2, stroke);
+    if *visible {
+        let line = [center + Vec2::new(-8.0, 7.0), center + Vec2::new(8.0, -7.0)];
+        ui.painter().line_segment(
+            line,
+            Stroke::new(4.0, ui.style().interact(&response).weak_bg_fill),
+        );
+        ui.painter().line_segment(line, stroke);
+    }
+    let clicked = response.on_hover_text(label).clicked();
+    if clicked {
+        *visible = !*visible;
+        ui.ctx().request_repaint();
+    }
+    clicked
 }

@@ -13,6 +13,9 @@ fn version_and_help_work_without_a_device() {
     assert!(help.contains("inspect-locking --legacy-scsi-salt"));
     assert!(help.contains("provision-check --serial"));
     assert!(help.contains("psid-revert --dry-run"));
+    assert!(help.contains("psid-revert --confirm-erase"));
+    assert!(help.contains("take-ownership --legacy-scsi-salt"));
+    assert!(help.contains("activate-locking-sp --legacy-scsi-salt"));
     assert!(help.contains("enable-lr0-locking --legacy-scsi-salt"));
     let version = Command::new(exe).arg("--version").output().unwrap();
     assert!(version.status.success());
@@ -23,7 +26,7 @@ fn version_and_help_work_without_a_device() {
 }
 
 #[test]
-fn destructive_commands_and_volume_paths_are_rejected_by_the_cli() {
+fn unconfirmed_destructive_commands_and_volume_paths_are_rejected_by_the_cli() {
     let exe = env!("CARGO_BIN_EXE_sedutil-rs");
     for args in [
         &["list", "--json", r"\\.\PhysicalDrive0"][..],
@@ -40,6 +43,21 @@ fn destructive_commands_and_volume_paths_are_rejected_by_the_cli() {
             "--dry-run",
             "--psid",
             "invalid",
+            "--serial",
+            "T7-123",
+            "--json",
+            r"\\.\PhysicalDrive0",
+        ][..],
+        &[
+            "psid-revert",
+            "--confirm-erase",
+            "--serial",
+            "T7-123",
+            "--json",
+            "D:",
+        ][..],
+        &[
+            "take-ownership",
             "--serial",
             "T7-123",
             "--json",

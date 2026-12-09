@@ -1,4 +1,4 @@
-# SEDUtil · Windows USB/SCSI alpha
+# SEDUtil · Windows x64 beta
 
 [Download a Windows x64 prerelease](https://github.com/Shaneosaure/sedutil/releases).
 
@@ -6,8 +6,10 @@
 desktop interface for the same Rust engine.
 
 `sedutil-rs inspect --json` reads the identity and TCG Opal Discovery 0 data
-of an explicitly selected USB disk on Windows x64. It sends standard SCSI
-INQUIRY and SECURITY PROTOCOL IN. Windows requires a read/write handle for
+of an explicitly selected USB or NVMe disk on Windows x64. The USB path sends standard
+SCSI INQUIRY and SECURITY PROTOCOL IN. The NVMe probe uses Windows storage metadata
+and the StorNVMe translation of SECURITY PROTOCOL IN to Security Receive.
+Windows requires a read/write handle for
 this pass-through IOCTL, so use an elevated terminal. The separate
 `inspect-lr0` command reads the global locking range via an authenticated
 Opal session.
@@ -43,7 +45,8 @@ ID. Use this compatibility profile for drives provisioned with that
 derivation.
 
 The parser follows TCG Storage Architecture Core 2.01 §3.3.6 and reads the
-Opal V2 fields defined in the Opal SSC. The Windows transport checks the
+Opal V2 fields defined in the Opal SSC. Discovery reports geometry and DataStore
+limits when their supported feature descriptors are present. The Windows transport checks the
 adapter's alignment mask, actual transfer length, SCSI status and sense
 bounds. [TCG Core](https://trustedcomputinggroup.org/resource/tcg-storage-architecture-core-specification/)
 · [Opal SSC](https://trustedcomputinggroup.org/wp-content/uploads/TCG-Storage-Opal-SSC-v2.30_pub.pdf)
@@ -95,19 +98,21 @@ cargo deny --locked --manifest-path fuzz/Cargo.toml --config deny.toml check
 ## Find disks
 
 Run `sedutil-rs list --json` in elevated PowerShell. It lists Windows disk
-interfaces and tries Discovery 0 on USB/SCSI devices. The `opal_status`
+interfaces and tries Discovery 0 on USB/SCSI and NVMe devices. The `opal_status`
 field distinguishes advertised Opal 2.0, advertised Opal 1.0, a successful
 response without either descriptor, an unavailable probe and an unsupported
 transport. `unavailable_interfaces` counts disks whose Windows interface
-could not be opened or identified during the scan. Native NVMe and SATA
-are listed by Windows bus type and have an unsupported transport status.
+could not be opened or identified during the scan. NVMe support is limited to
+discovery. If the Windows driver rejects the command, the probe is unavailable.
+Native SATA is listed by Windows bus type and has an unsupported transport status.
+[StorNVMe SCSI translation](https://learn.microsoft.com/en-us/windows-hardware/drivers/storage/stornvme-scsi-translation-support)
 
 ## Desktop app
 
 Open `sedutil-gui.exe` and approve the Windows elevation prompt. The
 **Disques** list refreshes on Windows disk-interface arrival and removal
-notifications. The automatic scan sends only INQUIRY and Discovery 0 to
-USB/SCSI devices.
+notifications. The automatic scan sends INQUIRY and Discovery 0 to USB/SCSI
+devices, and Discovery 0 to NVMe devices.
 
 - **Vue d’ensemble** shows Windows disk state, the last verified LR0 state
   and actions for inspection, provisioning checks and LR0 changes. The
@@ -115,27 +120,29 @@ USB/SCSI devices.
   state.
 - **Inspection** shows the result of a fresh disk scan when you click
   **Inspecter le disque**. It displays Windows metadata for all listed
-  transports and Discovery 0 for USB/SCSI disks that return it.
+  transports and Discovery 0 for USB/SCSI or NVMe disks that return it.
 - **Plages Opal** reads LR0, one numbered range or the entire locking table.
   The desktop app defaults to the compatible read/write Opal session for
   these reads. Both session modes use GET for range data. Clear the session
   checkbox to request a read-only session.
-- **Récupération** previews PSID Revert with Discovery 0.
+- **Provisionnement Opal** sets a new SID password and activates the Locking SP in separate steps.
+- **Récupération** previews PSID Revert and offers a confirmed reset for eligible offline USB/SCSI disks.
+- The eye buttons show or hide Windows serial numbers, PSID and passwords locally.
 - **Journal** shows completed operations and errors. The diagnostic export
   uses a Windows save dialog and masks serial numbers in the JSON file.
 
-For an Admin1 action, verify the displayed target, select the historical
-SCSI credential profile when it matches the disk and enter the masked
-password. The app cancels a pending confirmation on a disk-interface
-change. Operations recheck the selected disk's number and serial on the
-device handle.
+For SID and Admin1 actions, the desktop app displays the historical SCSI
+credential profile it uses. Verify the displayed disk and enter its SCSI
+profile password in the masked field. The app cancels a pending confirmation
+on a disk-interface change. Operations recheck the selected disk's number
+and serial on the device handle.
 
 For hardware acceptance, open the GUI with the test disk disconnected.
 Connect it and verify that it appears with the expected Opal status. Read
 LR0 and a numbered range. Test lock and unlock on a data volume with a
 witness file as described below, then disconnect the device and verify
-that its row disappears. Repeat detection with a USB disk from another
-vendor and an internal NVMe disk.
+that its row disappears. For an internal NVMe disk, check its Discovery 0 result
+in **Inspection** and verify that locking controls are disabled.
 
 ## Hardware acceptance test
 
@@ -201,7 +208,7 @@ reads up to 256 rows including LR0. Specify `--range N` to read one row on
 devices advertising more. `--compat-rw-session` selects the compatibility
 session mode while the command reads the same cells.
 
-## Check provisioning and preview a PSID Revert
+## Provisioning and PSID Revert
 
 Select the exact USB disk by serial in elevated PowerShell. These commands
 read SCSI identity and Discovery 0 without opening an authenticated session.
@@ -214,14 +221,47 @@ read SCSI identity and Discovery 0 without opening an authenticated session.
 `provision-check` reports `discovery_checks_pass` and any `blockers`.
 It checks for a synchronous TPer, an Opal V2 ComID, supported and inactive
 locking, and a known Block SID state with SID matching MSID and SID
-authentication unblocked. A passing result means the observed Discovery 0
+authentication unblocked. It also checks that the drive uses MSID as its
+initial SID PIN. A passing result means the observed Discovery 0
 state meets these checks. The command returns a JSON report even when checks
 fail. Identity mismatches and transport errors return a nonzero exit status.
 
 The PSID preview reports the target, its Opal transport capabilities, and
 the destructive effect of a real revert. It takes no PSID and always
-reports `psid_verified: false`. The CLI accepts `psid-revert` only with
-`--dry-run`.
+reports `psid_verified: false`. Discovery 0 alone does not establish that
+the PSID authority is implemented.
+
+The serial required for PSID confirmation is the serial reported by Windows.
+Use the eye button next to **Série Windows** to view it. The order of the
+characters can differ from the physical label. Enter the PSID from the label
+in the separate PSID field.
+
+`take-ownership` reads MSID in an unauthenticated Admin SP session, then
+authenticates with it to set the new SID credential. `activate-locking-sp`
+uses the current SID password and requires the Locking SP to be in
+Manufactured-Inactive state. The desktop app asks for the same credentials.
+Both operations validate Discovery 0 afterward. Use the same password and
+profile for the initial Admin1 session after activation. These operations
+do not configure LR0 lock bits or MBR shadowing.
+
+```powershell
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe take-ownership --legacy-scsi-salt --serial $serial --json $device
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe activate-locking-sp --legacy-scsi-salt --serial $serial --json $device
+```
+
+**PSID Revert is destructive.** Use it only on an expendable or backed-up
+disk. Take the verified disk offline in Windows before requesting the
+revert. The CLI requires `--confirm-erase`, then asks you to type the exact
+serial number and the PSID printed on the disk. The desktop app provides
+the same confirmation in **Récupération**. The PSID is entered in a masked
+field and passed directly to the disk. Neither the PSID nor MSID is included
+in the JSON or journal. The tool leaves the disk offline and checks that
+the reported locking state returned to its factory state. On an uncertain
+result, inspect the disk before retrying.
+
+```powershell
+.\target\x86_64-pc-windows-msvc\release\sedutil-rs.exe psid-revert --confirm-erase --serial $serial --json $device
+```
 
 ## Enable global locking range (LR0)
 
@@ -341,4 +381,4 @@ The patched Windows C++ reference is available as [sedutil-win-v0.1.0-rc.1](http
 | Authenticated inspection | Read LR0 with the existing Admin1 credential via masked input. Select the compatibility profile explicitly and bound authentication to one attempt. Test malformed Opal packet and token responses and timeouts using replay fixtures. |
 | Lock and unlock | Verify the selected physical drive by identity. Complete a lock, USB power cycle and unlock with the test file's SHA-256 preserved. |
 | Provision and PSID Revert | Gate destructive operations on the exact disk identity and confirmation. Verify the post-operation state and handle ambiguous completion without automatic retries. Validate on expendable media. |
-| Expand transport support | Add NVMe, SATA and Linux one transport at a time, with the same protocol fixtures and a hardware matrix. |
+| NVMe detection | Report Discovery 0 or the Windows probe error. Keep session operations on USB/SCSI. |
