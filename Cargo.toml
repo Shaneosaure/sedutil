@@ -17,7 +17,7 @@ repository = "https://github.com/Shaneosaure/sedutil"
 publish = false
 
 [dependencies]
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 hmac = { version = "0.13", features = ["zeroize"] }
 pbkdf2 = "0.13"
