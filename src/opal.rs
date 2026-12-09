@@ -7,13 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use hmac::Hmac;
-use pbkdf2::pbkdf2;
 use serde::Serialize;
-use sha1::Sha1;
 use zeroize::Zeroizing;
 
 use crate::Lr0Operation;
+
+mod management;
+pub(super) use management::{provision, revert_psid};
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -92,10 +92,9 @@ pub(super) fn read_lr0(
     com_id: u16,
     host: u32,
     compat_rw_session: bool,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<LockingRange> {
-    let session = open_session(transport, com_id, host, compat_rw_session, password, salt)?;
+    let session = open_session(transport, com_id, host, compat_rw_session, challenge)?;
     let values = read_range(transport, com_id, session, 0)?;
     finish(transport, com_id, session, values)
 }
@@ -105,11 +104,10 @@ pub(super) fn read_locking(
     com_id: u16,
     host: u32,
     compat_rw_session: bool,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
     selected_range: Option<u16>,
 ) -> Result<LockingInspection> {
-    let session = open_session(transport, com_id, host, compat_rw_session, password, salt)?;
+    let session = open_session(transport, com_id, host, compat_rw_session, challenge)?;
     let result = read_locking_rows(transport, com_id, session, selected_range)?;
     finish(transport, com_id, session, result)
 }
@@ -168,10 +166,9 @@ pub(super) fn set_lr0(
     com_id: u16,
     host: u32,
     operation: Lr0Operation,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<SetLr0Result> {
-    let session = open_session(transport, com_id, host, true, password, salt)?;
+    let session = open_session(transport, com_id, host, true, challenge)?;
     let before = match read_range(transport, com_id, session, 0)? {
         Ok(before) => before,
         Err(error) => return finish(transport, com_id, session, Err(error)),
@@ -272,21 +269,27 @@ fn open_session(
     com_id: u16,
     host: u32,
     compat_rw_session: bool,
-    password: Zeroizing<String>,
-    salt: &[u8; 20],
+    challenge: Zeroizing<[u8; 32]>,
 ) -> Result<Session> {
-    // The legacy C++ profile hashes at most 256 bytes. Reject longer input
-    // explicitly so a typo cannot silently authenticate a truncated secret.
-    if password.is_empty() || password.len() > 256 || password.as_bytes().contains(&0) {
-        return Err("Admin1 password must contain 1–256 UTF-8 bytes without NUL".into());
-    }
+    start_authenticated_session(
+        transport,
+        com_id,
+        host,
+        compat_rw_session,
+        LOCKING_SP,
+        Some((ADMIN1, &*challenge)),
+    )
+}
 
-    let mut challenge = Zeroizing::new([0; 32]);
-    pbkdf2::<Hmac<Sha1>>(password.as_bytes(), salt, 75_000, &mut *challenge)
-        .map_err(|_| "unable to initialize the legacy Admin1 derivation")?;
-    drop(password);
-    let request = start_session(com_id, host, compat_rw_session, &challenge);
-    drop(challenge);
+fn start_authenticated_session(
+    transport: &mut impl Transport,
+    com_id: u16,
+    host: u32,
+    write: bool,
+    sp: [u8; 8],
+    authentication: Option<([u8; 8], &[u8])>,
+) -> Result<Session> {
+    let request = start_session(com_id, host, write, sp, authentication);
     transport
         .send(com_id, &request)
         .map_err(|e| format!("StartSession send: {e}"))?;
@@ -363,7 +366,15 @@ fn close_session(transport: &mut impl Transport, com_id: u16, session: Session) 
 
 // Poll IF-RECV only. An OUT request, including StartSession, is never retried.
 fn receive(transport: &mut impl Transport, com_id: u16) -> Result<Zeroizing<Vec<u8>>> {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    receive_with_timeout(transport, com_id, Duration::from_secs(2))
+}
+
+fn receive_with_timeout(
+    transport: &mut impl Transport,
+    com_id: u16,
+    timeout: Duration,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let deadline = Instant::now() + timeout;
     loop {
         thread::sleep(Duration::from_millis(25));
         let reply = Zeroizing::new(transport.receive(com_id)?);
@@ -384,20 +395,27 @@ fn receive(transport: &mut impl Transport, com_id: u16) -> Result<Zeroizing<Vec<
 fn start_session(
     com_id: u16,
     host: u32,
-    compat_rw_session: bool,
-    challenge: &[u8; 32],
+    write: bool,
+    sp: [u8; 8],
+    authentication: Option<([u8; 8], &[u8])>,
 ) -> Zeroizing<[u8; OUT_LEN]> {
-    // Sized to prevent reallocation while the authentication material is present.
-    let mut args = Zeroizing::new(Vec::with_capacity(96));
+    let mut args = Zeroizing::new(Vec::with_capacity(
+        64 + authentication.map_or(0, |(_, pin)| pin.len()),
+    ));
     call(&mut args, SM, START_SESSION);
     args.extend_from_slice(&[LIST, 0x84]);
     args.extend_from_slice(&host.to_be_bytes());
-    uid(&mut args, LOCKING_SP);
-    args.extend_from_slice(&[u8::from(compat_rw_session), NAME, 0, 0xd0, 32]); // Write, HostChallenge
-    args.extend_from_slice(challenge);
-    args.extend_from_slice(&[END_NAME, NAME, 3]); // HostSigningAuthority
-    uid(&mut args, ADMIN1);
-    args.extend_from_slice(&[END_NAME, END_LIST]);
+    uid(&mut args, sp);
+    args.push(u8::from(write));
+    if let Some((authority, challenge)) = authentication {
+        let length = u8::try_from(challenge.len()).expect("validated Opal challenge");
+        args.extend_from_slice(&[NAME, 0, 0xd0, length]);
+        args.extend_from_slice(challenge);
+        args.extend_from_slice(&[END_NAME, NAME, 3]);
+        uid(&mut args, authority);
+        args.push(END_NAME);
+    }
+    args.push(END_LIST);
     args.extend_from_slice(&STATUS_TRAILER);
     frame(com_id, Session::default(), &args)
 }
@@ -722,7 +740,12 @@ mod tests {
         host: HOST,
         tper: 0x1234,
     };
-    const SALT: [u8; 20] = *b"Samsung \0\0\0\0\0\0\0\0\0\0\0\0";
+    // Public compatibility vector used as an opaque fixture for the transport.
+    const TEST_CHALLENGE: [u8; 32] = [
+        0x1b, 0xc5, 0xe2, 0x7d, 0xbd, 0x51, 0xbb, 0x10, 0xc5, 0x01, 0x2a, 0xe2, 0xf0, 0x02, 0xce,
+        0x69, 0xa6, 0x10, 0xff, 0x4b, 0xd6, 0xeb, 0x0e, 0x5a, 0x80, 0xb9, 0xf0, 0x2d, 0xa8, 0x79,
+        0xe7, 0x8b,
+    ];
 
     fn sync_reply(host: u8) -> Vec<u8> {
         let mut payload = vec![
@@ -731,6 +754,124 @@ mod tests {
         ];
         payload.extend_from_slice(&STATUS_TRAILER);
         frame(COM_ID, Session::default(), &payload).to_vec()
+    }
+
+    #[test]
+    fn ownership_reads_msid_then_sends_one_sid_set() {
+        use crate::ProvisionStep;
+
+        let close = frame(COM_ID, SESSION, &[END_SESSION]).to_vec();
+        let mut msid = vec![LIST, LIST, NAME, 3, 0xa4];
+        msid.extend_from_slice(b"msid");
+        msid.extend_from_slice(&[END_NAME, END_LIST, END_LIST]);
+        msid.extend_from_slice(&STATUS_TRAILER);
+        let mut lifecycle = vec![LIST, LIST, NAME, 6, 8, END_NAME, END_LIST, END_LIST];
+        lifecycle.extend_from_slice(&STATUS_TRAILER);
+        let mut ack = vec![LIST, END_LIST];
+        ack.extend_from_slice(&STATUS_TRAILER);
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &msid).to_vec(),
+                close.clone(),
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &lifecycle).to_vec(),
+                frame(COM_ID, SESSION, &ack).to_vec(),
+                close,
+            ]
+            .into(),
+            ..Default::default()
+        };
+        provision(
+            &mut sim,
+            COM_ID,
+            HOST,
+            ProvisionStep::TakeOwnership,
+            Zeroizing::new(TEST_CHALLENGE),
+        )
+        .unwrap();
+        assert_eq!(sim.sent.len(), 7);
+        assert!(sim.sent[3].windows(4).any(|bytes| bytes == b"msid"));
+        assert_eq!(&sim.sent[5][HEADER + 11..HEADER + 19], &SET);
+        assert!(sim.sent[5].windows(32).any(|bytes| bytes == TEST_CHALLENGE));
+    }
+
+    #[test]
+    fn activation_does_not_send_another_command_when_the_reply_is_missing() {
+        use crate::ProvisionStep;
+
+        let mut lifecycle = vec![LIST, LIST, NAME, 6, 8, END_NAME, END_LIST, END_LIST];
+        lifecycle.extend_from_slice(&STATUS_TRAILER);
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &lifecycle).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let error = provision(
+            &mut sim,
+            COM_ID,
+            HOST,
+            ProvisionStep::ActivateLockingSp,
+            Zeroizing::new(TEST_CHALLENGE),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Outcome uncertain"));
+        assert_eq!(sim.sent.len(), 3);
+        assert_eq!(
+            &sim.sent[2][HEADER + 11..HEADER + 19],
+            &[0, 0, 0, 6, 0, 0, 2, 3]
+        );
+    }
+
+    #[test]
+    fn psid_revert_sends_one_revert_and_does_not_close_the_aborted_session() {
+        let mut ack = vec![LIST, END_LIST];
+        ack.extend_from_slice(&STATUS_TRAILER);
+        let mut sim = Sim {
+            received: [
+                sync_reply(HOST as u8),
+                frame(COM_ID, SESSION, &ack).to_vec(),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        revert_psid(
+            &mut sim,
+            COM_ID,
+            HOST,
+            Zeroizing::new("EXAMPLE0123456789".into()),
+        )
+        .unwrap();
+        assert_eq!(sim.sent.len(), 2);
+        assert_eq!(
+            &sim.sent[1][HEADER + 11..HEADER + 19],
+            &[0, 0, 0, 6, 0, 0, 2, 2]
+        );
+        assert!(
+            sim.sent[0]
+                .windows(17)
+                .any(|bytes| bytes == b"EXAMPLE0123456789")
+        );
+        assert!(
+            sim.sent[0]
+                .windows(8)
+                .any(|bytes| bytes == [0, 0, 0, 9, 0, 1, 0xff, 1])
+        );
+    }
+
+    #[test]
+    fn rejected_psid_never_sends_revert() {
+        let mut rejected = vec![LIST, END_LIST];
+        rejected.extend_from_slice(&[END_DATA, LIST, 1, 0, 0, END_LIST]);
+        let mut sim = Sim {
+            received: [frame(COM_ID, Session::default(), &rejected).to_vec()].into(),
+            ..Default::default()
+        };
+        assert!(revert_psid(&mut sim, COM_ID, HOST, Zeroizing::new("invalid".into())).is_err());
+        assert_eq!(sim.sent.len(), 1);
     }
 
     fn lr0_reply() -> Vec<u8> {
@@ -820,14 +961,7 @@ mod tests {
     }
 
     fn test_read(sim: &mut Sim) -> Result<LockingRange> {
-        read_lr0(
-            sim,
-            COM_ID,
-            HOST,
-            false,
-            Zeroizing::new("password".into()),
-            &SALT,
-        )
+        read_lr0(sim, COM_ID, HOST, false, Zeroizing::new(TEST_CHALLENGE))
     }
 
     fn max_ranges_reply(value: &[u8]) -> Vec<u8> {
@@ -844,8 +978,7 @@ mod tests {
             COM_ID,
             HOST,
             false,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
             range,
         )
     }
@@ -1005,8 +1138,9 @@ mod tests {
 
     #[test]
     fn rw_compatibility_changes_only_the_session_write_flag() {
-        let read_only = start_session(COM_ID, HOST, false, &[0; 32]);
-        let read_write = start_session(COM_ID, HOST, true, &[0; 32]);
+        let auth = Some((ADMIN1, &[0; 32][..]));
+        let read_only = start_session(COM_ID, HOST, false, LOCKING_SP, auth);
+        let read_write = start_session(COM_ID, HOST, true, LOCKING_SP, auth);
         let changes: Vec<_> = read_only
             .iter()
             .zip(read_write.iter())
@@ -1125,8 +1259,7 @@ mod tests {
             COM_ID,
             HOST,
             Lr0Operation::Unlock,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
     }
 
@@ -1161,8 +1294,7 @@ mod tests {
             COM_ID,
             HOST,
             Lr0Operation::EnableLocking,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
         .unwrap();
         assert!(result.changed);
@@ -1205,8 +1337,7 @@ mod tests {
                 COM_ID,
                 HOST,
                 Lr0Operation::EnableLocking,
-                Zeroizing::new("password".into()),
-                &SALT,
+                Zeroizing::new(TEST_CHALLENGE),
             );
             if locked {
                 assert!(
@@ -1280,8 +1411,7 @@ mod tests {
             COM_ID,
             HOST,
             Lr0Operation::Lock,
-            Zeroizing::new("password".into()),
-            &SALT,
+            Zeroizing::new(TEST_CHALLENGE),
         )
         .unwrap();
         assert!(result.changed);
@@ -1327,8 +1457,7 @@ mod tests {
                 COM_ID,
                 HOST,
                 Lr0Operation::Lock,
-                Zeroizing::new("password".into()),
-                &SALT,
+                Zeroizing::new(TEST_CHALLENGE),
             );
             if let Some(error) = error {
                 assert!(result.unwrap_err().to_string().contains(error));
@@ -1450,24 +1579,5 @@ mod tests {
                 .contains("readback confirmed the unlock")
         );
         assert_eq!(sim.sent.len(), 5);
-    }
-
-    #[test]
-    fn rejects_invalid_passwords_before_any_io() {
-        let mut sim = Sim::default();
-        for invalid in [String::new(), "x".repeat(257), "a\0b".into()] {
-            assert!(
-                read_lr0(
-                    &mut sim,
-                    COM_ID,
-                    HOST,
-                    false,
-                    Zeroizing::new(invalid),
-                    &SALT
-                )
-                .is_err()
-            );
-            assert!(sim.sent.is_empty());
-        }
     }
 }

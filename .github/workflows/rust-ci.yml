@@ -226,4 +226,4 @@ jobs:
           archive="sedutil-rs-windows-x64-${GITHUB_SHA:0:12}.zip"
           gh release create "$GITHUB_REF_NAME" "dist/$archive" dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
-            --notes 'Windows x64 USB/SCSI alpha with CLI and desktop GUI. See README.md for supported operations and hardware validation.'
+            --notes 'Windows x64 beta with CLI and desktop GUI. USB/SCSI provisioning with per-device credential derivation, global range locking and PSID Revert. Read-only NVMe discovery. The historical SCSI profile remains available for existing credentials. See README.md for supported operations and hardware validation.'

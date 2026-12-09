@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::ptr::{from_mut, from_ref, null, null_mut};
 
 use crate::{
-    DiagnosticKind, Lr0Operation, diagnostics,
+    CredentialProfile, DiagnosticKind, Lr0Operation, ProvisionStep, credentials, diagnostics,
     discovery::Discovery,
     inquiry::{Inquiry, STANDARD_INQUIRY_LEN},
     opal,
@@ -21,7 +21,9 @@ use zeroize::Zeroizing;
 
 use windows_sys::Win32::{
     Storage::{
-        FileSystem::{BusTypeUsb, FILE_SHARE_READ, FILE_SHARE_WRITE},
+        FileSystem::{
+            BusTypeNvme as BUS_NVME, BusTypeUsb as BUS_USB, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
         IscsiDisc::{
             IOCTL_SCSI_PASS_THROUGH_DIRECT, SCSI_IOCTL_DATA_IN, SCSI_IOCTL_DATA_OUT,
             SCSI_PASS_THROUGH_DIRECT,
@@ -89,6 +91,8 @@ const DISCOVERY_IN: [u8; 12] = [
     0,
 ];
 const DISCOVERY_ALLOCATION: usize = DISCOVERY_BLOCKS as usize * 512;
+// StorNVMe translates this byte-counted SCSI command to NVMe Security Receive.
+const NVME_DISCOVERY_IN: [u8; 12] = [0xa2, 1, 0, 1, 0, 0, 0, 0, 8, 0, 0, 0];
 const SENSE_CAPACITY: usize = 32;
 const MAX_ALIGNMENT: usize = 65536;
 
@@ -108,16 +112,54 @@ pub struct Report {
     pub product_id: String,
     pub firmware_revision: String,
     pub serial_number: Option<String>,
-    legacy_scsi_salt_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    legacy_scsi_salt_hex: Option<String>,
     pub discovery: Discovery,
 }
 
 impl Report {
+    fn derive_challenge(
+        &self,
+        profile: CredentialProfile,
+        password: Zeroizing<String>,
+        legacy_salt: &[u8; 20],
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        let serial = self
+            .serial_number
+            .as_deref()
+            .ok_or("disk serial number unavailable")?;
+        let salt = match profile {
+            CredentialProfile::DeviceSerialV1 => credentials::SaltSpec::DeviceSerialV1 {
+                vendor: &self.vendor_id,
+                serial,
+            },
+            CredentialProfile::LegacyScsiSalt => credentials::SaltSpec::LegacyScsiSalt(legacy_salt),
+        };
+        Ok(credentials::derive(salt, password)?)
+    }
     pub fn admin1_available(&self) -> bool {
         self.admin1_com_id().is_ok()
     }
 
+    pub fn provision_available(&self, step: ProvisionStep) -> bool {
+        self.bus == "USB" && diagnostics::provision_com_id(&self.discovery, step).is_ok()
+    }
+
+    pub fn psid_revert_available(&self) -> bool {
+        self.bus == "USB"
+            && matches!(
+                diagnostics::evaluate(&self.discovery, DiagnosticKind::PsidRevertDryRun),
+                Diagnostic::PsidRevert {
+                    discovery_checks_pass: true,
+                    ..
+                }
+            )
+    }
+
     fn admin1_com_id(&self) -> Result<u16> {
+        if self.bus != "USB" {
+            return Err("Opal sessions require a USB/SCSI disk".into());
+        }
         let discovery = &self.discovery;
         if !discovery.tper.as_ref().is_some_and(|tper| tper.sync)
             || !discovery
@@ -145,7 +187,7 @@ pub struct AuthenticatedReport {
     #[serde(flatten)]
     inspection: Report,
     authority: &'static str,
-    credential_profile: &'static str,
+    pub credential_profile: CredentialProfile,
     pub session_mode: &'static str,
     pub lr0: LockingRange,
 }
@@ -155,7 +197,7 @@ pub struct LockingReport {
     #[serde(flatten)]
     inspection: Report,
     authority: &'static str,
-    credential_profile: &'static str,
+    pub credential_profile: CredentialProfile,
     pub session_mode: &'static str,
     #[serde(flatten)]
     pub locking: LockingInspection,
@@ -170,12 +212,29 @@ pub struct DiagnosticReport {
 }
 
 #[derive(Serialize)]
+pub struct ProvisionReport {
+    #[serde(flatten)]
+    inspection: Report,
+    operation: ProvisionStep,
+    credential_profile: CredentialProfile,
+}
+
+#[derive(Serialize)]
+pub struct PsidRevertReport {
+    #[serde(flatten)]
+    inspection: Report,
+    operation: &'static str,
+    dry_run: bool,
+    psid_verified: bool,
+}
+
+#[derive(Serialize)]
 pub struct SetLr0Report {
     schema_version: u8,
     device: String,
     serial_number: String,
     authority: &'static str,
-    credential_profile: &'static str,
+    pub credential_profile: CredentialProfile,
     session_mode: &'static str,
     #[serde(flatten)]
     pub transition: SetLr0Result,
@@ -189,8 +248,12 @@ struct Admin1Target {
 }
 
 pub fn inspect(address: &DiskAddress) -> Result<Report> {
-    let (_, report, _) = probe(address)?;
-    Ok(report)
+    let (disk, descriptor) = open_probe(address)?;
+    match storage_bus(&descriptor)? {
+        BUS_USB => Ok(inspect_usb(address, &disk, &descriptor)?.0),
+        BUS_NVME => inspect_nvme(address, &disk, &descriptor),
+        _ => Err("Opal Discovery 0 is available for USB/SCSI and NVMe disks".into()),
+    }
 }
 
 pub fn diagnose(
@@ -206,9 +269,81 @@ pub fn diagnose(
     })
 }
 
+pub fn provision(
+    address: &DiskAddress,
+    expected_serial: &str,
+    step: ProvisionStep,
+    profile: CredentialProfile,
+    get_password: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<ProvisionReport> {
+    if step == ProvisionStep::TakeOwnership && profile != CredentialProfile::DeviceSerialV1 {
+        return Err("new SID credentials require the device-serial-v1 profile".into());
+    }
+    let (mut disk, mut inspection, salt) = verified_probe(address, expected_serial)?;
+    let com_id = diagnostics::provision_com_id(&inspection.discovery, step)?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
+    opal::provision(&mut disk, com_id, std::process::id(), step, challenge)?;
+    let verified = (|| -> Result<Discovery> {
+        let response = receive(&disk.device, ReadCommand::Discovery, disk.alignment)?;
+        let discovery = Discovery::parse(&response)?;
+        diagnostics::verify_provision(&discovery, com_id, step)?;
+        Ok(discovery)
+    })();
+    inspection.discovery = verified.map_err(|error| {
+        format!("The provisioning method was acknowledged, but verification failed: {error}. Inspect the disk before retrying")
+    })?;
+    Ok(ProvisionReport {
+        inspection,
+        operation: step,
+        credential_profile: profile,
+    })
+}
+
+pub fn revert_psid(
+    address: &DiskAddress,
+    expected_serial: &str,
+    confirm: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<PsidRevertReport> {
+    let (mut disk, mut inspection, _) = verified_probe(address, expected_serial)?;
+    if !inspection.psid_revert_available() {
+        return Err("Discovery 0 checks for PSID Revert failed".into());
+    }
+    let com_id = diagnostics::opal_com_id(&inspection.discovery).ok_or("invalid Opal ComID")?;
+    disk.require_offline()?;
+    let psid = confirm()?;
+    disk.require_offline()?;
+    opal::revert_psid(&mut disk, com_id, std::process::id(), psid)?;
+    let verified = (|| -> Result<Discovery> {
+        let response = receive(&disk.device, ReadCommand::Discovery, disk.alignment)?;
+        let discovery = Discovery::parse(&response)?;
+        if !discovery
+            .locking
+            .as_ref()
+            .is_some_and(|locking| !locking.locking_enabled && !locking.locked)
+            || discovery
+                .block_sid
+                .as_ref()
+                .is_some_and(|sid| !sid.sid_matches_msid)
+        {
+            return Err("Discovery 0 does not report factory locking state".into());
+        }
+        Ok(discovery)
+    })();
+    inspection.discovery = verified.map_err(|error| {
+        format!("PSID Revert was acknowledged, but factory state could not be verified: {error}. Inspect the disk before retrying")
+    })?;
+    Ok(PsidRevertReport {
+        inspection,
+        operation: "psid-revert",
+        dry_run: false,
+        psid_verified: true,
+    })
+}
+
 pub fn inspect_lr0(
     address: &DiskAddress,
     expected_serial: &str,
+    profile: CredentialProfile,
     compat_rw_session: bool,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
 ) -> Result<AuthenticatedReport> {
@@ -218,19 +353,18 @@ pub fn inspect_lr0(
         com_id,
         salt,
     } = admin1_target(address, expected_serial)?;
-    let password = get_password()?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
     let lr0 = opal::read_lr0(
         &mut disk,
         com_id,
         std::process::id(),
         compat_rw_session,
-        password,
-        &salt,
+        challenge,
     )?;
     Ok(AuthenticatedReport {
         inspection,
         authority: "Admin1",
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
         session_mode: if compat_rw_session {
             "read-write"
         } else {
@@ -243,6 +377,7 @@ pub fn inspect_lr0(
 pub fn inspect_locking(
     address: &DiskAddress,
     expected_serial: &str,
+    profile: CredentialProfile,
     compat_rw_session: bool,
     range: Option<u16>,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
@@ -253,20 +388,19 @@ pub fn inspect_locking(
         com_id,
         salt,
     } = admin1_target(address, expected_serial)?;
-    let password = get_password()?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
     let locking = opal::read_locking(
         &mut disk,
         com_id,
         std::process::id(),
         compat_rw_session,
-        password,
-        &salt,
+        challenge,
         range,
     )?;
     Ok(LockingReport {
         inspection,
         authority: "Admin1",
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
         session_mode: if compat_rw_session {
             "read-write"
         } else {
@@ -279,6 +413,7 @@ pub fn inspect_locking(
 pub fn set_lr0(
     address: &DiskAddress,
     expected_serial: &str,
+    profile: CredentialProfile,
     operation: Lr0Operation,
     manage_mount: bool,
     get_password: impl FnOnce() -> Result<Zeroizing<String>>,
@@ -293,15 +428,8 @@ pub fn set_lr0(
     if operation == Lr0Operation::Lock && !disk.auto_unmount {
         disk.require_offline()?;
     }
-    let password = get_password()?;
-    let transition = opal::set_lr0(
-        &mut disk,
-        com_id,
-        std::process::id(),
-        operation,
-        password,
-        &salt,
-    )?;
+    let challenge = inspection.derive_challenge(profile, get_password()?, &salt)?;
+    let transition = opal::set_lr0(&mut disk, com_id, std::process::id(), operation, challenge)?;
     if operation == Lr0Operation::Unlock && manage_mount {
         disk.mount().map_err(|e| format!(
             "LR0 unlock verified, but Windows mount preparation failed: {e}. Check Windows disk state"
@@ -312,7 +440,7 @@ pub fn set_lr0(
         device: inspection.device,
         serial_number: expected_serial.to_owned(),
         authority: "Admin1",
-        credential_profile: "legacy-scsi-salt",
+        credential_profile: profile,
         session_mode: "read-write",
         transition,
     })
@@ -333,14 +461,18 @@ fn verified_probe(
     address: &DiskAddress,
     expected_serial: &str,
 ) -> Result<(Disk, Report, [u8; 20])> {
-    let target = probe(address)?;
-    if target.1.serial_number.as_deref() != Some(expected_serial) {
+    let (disk, descriptor) = open_probe(address)?;
+    if storage_bus(&descriptor)? != BUS_USB {
+        return Err("Opal sessions and diagnostics require a USB/SCSI disk".into());
+    }
+    if serial_number(&descriptor)?.as_deref() != Some(expected_serial) {
         return Err("disk serial does not match the selected device".into());
     }
-    Ok(target)
+    let (report, salt) = inspect_usb(address, &disk, &descriptor)?;
+    Ok((disk, report, salt))
 }
 
-fn probe(address: &DiskAddress) -> Result<(Disk, Report, [u8; 20])> {
+fn open_probe(address: &DiskAddress) -> Result<(Disk, Vec<u8>)> {
     let path = address.physical_path();
     let open_path = address
         .interface
@@ -358,11 +490,6 @@ fn probe(address: &DiskAddress) -> Result<(Disk, Report, [u8; 20])> {
     }
 
     let descriptor = storage_property(&device, StorageDeviceProperty, "device descriptor")?;
-    let bus = read_u32(&descriptor, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType))?;
-    if bus != BusTypeUsb as u32 {
-        return Err(format!("expected a USB disk, Windows reported bus type {bus}").into());
-    }
-    let serial_number = serial_number(&descriptor)?;
     let adapter = storage_property(&device, StorageAdapterProperty, "adapter descriptor")?;
     let mask = read_u32(
         &adapter,
@@ -373,32 +500,66 @@ fn probe(address: &DiskAddress) -> Result<(Disk, Report, [u8; 20])> {
         .filter(|&n| n.is_power_of_two() && n <= MAX_ALIGNMENT)
         .ok_or("invalid storage adapter alignment mask")?;
 
-    let inquiry = receive(&device, ReadCommand::Inquiry, alignment)?;
-    let inquiry = Inquiry::parse(&inquiry)?;
-    let discovery = receive(&device, ReadCommand::Discovery, alignment)?;
-    let discovery = Discovery::parse(&discovery)?;
-
-    let salt = inquiry.legacy_scsi_salt();
-    let report = Report {
-        schema_version: 1,
-        device: path,
-        bus: "USB",
-        vendor_id: inquiry.vendor_id(),
-        product_id: inquiry.product_id(),
-        firmware_revision: inquiry.revision(),
-        serial_number,
-        legacy_scsi_salt_hex: salt.iter().map(|byte| format!("{byte:02x}")).collect(),
-        discovery,
-    };
     Ok((
         Disk {
             device,
             alignment,
             auto_unmount: false,
         },
-        report,
-        salt,
+        descriptor,
     ))
+}
+
+fn storage_bus(descriptor: &[u8]) -> Result<i32> {
+    Ok(read_u32(descriptor, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType))? as i32)
+}
+
+fn inspect_usb(
+    address: &DiskAddress,
+    disk: &Disk,
+    descriptor: &[u8],
+) -> Result<(Report, [u8; 20])> {
+    let serial_number = serial_number(descriptor)?;
+    let inquiry = receive(&disk.device, ReadCommand::Inquiry, disk.alignment)?;
+    let inquiry = Inquiry::parse(&inquiry)?;
+    let discovery = receive(&disk.device, ReadCommand::Discovery, disk.alignment)?;
+    let discovery = Discovery::parse(&discovery)?;
+
+    let salt = inquiry.legacy_scsi_salt();
+    let report = Report {
+        schema_version: 1,
+        device: address.physical_path(),
+        bus: "USB",
+        vendor_id: inquiry.vendor_id(),
+        product_id: inquiry.product_id(),
+        firmware_revision: inquiry.revision(),
+        serial_number,
+        legacy_scsi_salt_hex: Some(salt.iter().map(|byte| format!("{byte:02x}")).collect()),
+        discovery,
+    };
+    Ok((report, salt))
+}
+
+fn inspect_nvme(address: &DiskAddress, disk: &Disk, descriptor: &[u8]) -> Result<Report> {
+    let serial_number = serial_number(descriptor)?;
+    let response = receive(&disk.device, ReadCommand::NvmeDiscovery, disk.alignment)?;
+    let label = |offset| {
+        descriptor_string(descriptor, offset)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    Ok(Report {
+        schema_version: 1,
+        device: address.physical_path(),
+        bus: "NVMe",
+        vendor_id: label(offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset)),
+        product_id: label(offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset)),
+        firmware_revision: label(offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductRevisionOffset)),
+        serial_number,
+        legacy_scsi_salt_hex: None,
+        discovery: Discovery::parse(&response)?,
+    })
 }
 
 fn storage_property(device: &File, property: STORAGE_PROPERTY_ID, name: &str) -> Result<Vec<u8>> {
@@ -474,6 +635,7 @@ fn descriptor_string(descriptor: &[u8], offset_field: usize) -> Result<Option<St
 enum ReadCommand {
     Inquiry,
     Discovery,
+    NvmeDiscovery,
 }
 
 impl ReadCommand {
@@ -481,6 +643,11 @@ impl ReadCommand {
         match self {
             Self::Inquiry => ("SCSI INQUIRY", &INQUIRY, STANDARD_INQUIRY_LEN),
             Self::Discovery => ("Opal Discovery 0", &DISCOVERY_IN, DISCOVERY_ALLOCATION),
+            Self::NvmeDiscovery => (
+                "NVMe Opal Discovery 0",
+                &NVME_DISCOVERY_IN,
+                DISCOVERY_ALLOCATION,
+            ),
         }
     }
 }
@@ -518,7 +685,7 @@ fn disk_is_offline(device: &File) -> Result<bool> {
 impl Disk {
     fn require_offline(&self) -> Result<()> {
         if !disk_is_offline(&self.device)? {
-            return Err("lock-lr0 requires the target disk to be offline in Windows".into());
+            return Err("this operation requires the target disk to be offline in Windows".into());
         }
         Ok(())
     }
@@ -776,6 +943,16 @@ mod tests {
         assert_eq!(INQUIRY, [0x12, 0, 0, 0, 36, 0]);
         assert_eq!(DISCOVERY_IN, [0xa2, 1, 0, 1, 0x80, 0, 0, 0, 0, 4, 0, 0]);
         assert_eq!(DISCOVERY_ALLOCATION, 2048);
+    }
+
+    #[test]
+    fn nvme_discovery_only_receives_protocol_one_with_byte_allocation() {
+        let (_, cdb, allocation) = ReadCommand::NvmeDiscovery.parts();
+        assert_eq!(cdb, [0xa2, 1, 0, 1, 0, 0, 0, 0, 8, 0, 0, 0]);
+        assert_eq!(
+            u32::from_be_bytes(cdb[6..10].try_into().unwrap()) as usize,
+            allocation
+        );
     }
 
     #[test]

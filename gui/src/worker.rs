@@ -7,9 +7,9 @@ use std::thread;
 use eframe::egui;
 use sedutil_rs::windows::{
     self, AuthenticatedReport, DiagnosticReport, DiskAddress, DiskInfo, Inventory, LockingReport,
-    SetLr0Report,
+    ProvisionReport, PsidRevertReport, SetLr0Report,
 };
-use sedutil_rs::{DiagnosticKind, Lr0Operation};
+use sedutil_rs::{CredentialProfile, DiagnosticKind, Lr0Operation, ProvisionStep};
 use serde_json::Value;
 use zeroize::Zeroizing;
 
@@ -40,6 +40,8 @@ pub enum Operation {
     ReadLr0(bool),
     ReadRanges(Option<u16>, bool),
     Diagnose(DiagnosticKind),
+    Provision(ProvisionStep),
+    RevertPsid,
     Change(Lr0Operation, bool),
 }
 
@@ -54,6 +56,9 @@ impl Operation {
             Self::Diagnose(DiagnosticKind::PsidRevertDryRun) => {
                 "Prévisualiser la réinitialisation PSID"
             }
+            Self::Provision(ProvisionStep::TakeOwnership) => "Définir le mot de passe SID",
+            Self::Provision(ProvisionStep::ActivateLockingSp) => "Activer le Locking SP",
+            Self::RevertPsid => "Réinitialiser par PSID et effacer le disque",
             Self::Change(Lr0Operation::EnableLocking, _) => "Activer les verrous LR0",
             Self::Change(Lr0Operation::Lock, true) => "Verrouiller et démonter",
             Self::Change(Lr0Operation::Lock, false) => "Verrouiller LR0",
@@ -69,19 +74,38 @@ impl Operation {
             format!(
                 "Le disque a rejeté cette ouverture de session en lecture seule. Activez le mode lecture/écriture compatible et relancez la lecture. {error}"
             )
+        } else if error == "StartSession: NOT_AUTHORIZED (0x01)"
+            && matches!(
+                self,
+                Self::ReadLr0(_)
+                    | Self::ReadRanges(..)
+                    | Self::Change(..)
+                    | Self::Provision(ProvisionStep::ActivateLockingSp)
+            )
+        {
+            format!(
+                "Authentification refusée. Vérifiez le mot de passe et le profil utilisé lors du provisionnement. {error}"
+            )
         } else {
             error.to_owned()
         }
     }
 
     pub fn changes_state(self) -> bool {
-        matches!(self, Self::Change(..))
+        matches!(
+            self,
+            Self::Change(..) | Self::Provision(_) | Self::RevertPsid
+        )
     }
 
     pub fn needs_password(self) -> bool {
         matches!(
             self,
-            Self::ReadLr0(_) | Self::ReadRanges(..) | Self::Change(..)
+            Self::ReadLr0(_)
+                | Self::ReadRanges(..)
+                | Self::Change(..)
+                | Self::Provision(_)
+                | Self::RevertPsid
         )
     }
 }
@@ -91,6 +115,7 @@ pub enum Request {
     Run {
         target: Target,
         operation: Operation,
+        profile: CredentialProfile,
         password: Option<Zeroizing<String>>,
     },
     Save(PathBuf, Value),
@@ -101,6 +126,8 @@ pub enum Output {
     Lr0(AuthenticatedReport),
     Ranges(LockingReport),
     Diagnostic(DiagnosticReport),
+    Provision(ProvisionReport),
+    Reverted(PsidRevertReport),
     Transition(SetLr0Report),
 }
 
@@ -111,6 +138,8 @@ impl Output {
             Self::Lr0(report) => serde_json::to_value(report),
             Self::Ranges(report) => serde_json::to_value(report),
             Self::Diagnostic(report) => serde_json::to_value(report),
+            Self::Provision(report) => serde_json::to_value(report),
+            Self::Reverted(report) => serde_json::to_value(report),
             Self::Transition(report) => serde_json::to_value(report),
         }
     }
@@ -132,9 +161,10 @@ pub fn start(ctx: egui::Context) -> (Sender<Request>, Receiver<Reply>) {
                 Request::Run {
                     target,
                     operation,
+                    profile,
                     password,
                 } => {
-                    let result = run(&target, operation, password)
+                    let result = run(&target, operation, profile, password)
                         .map(Box::new)
                         .map_err(|e| e.to_string());
                     Reply::Worked(target, operation, result)
@@ -158,6 +188,7 @@ pub fn start(ctx: egui::Context) -> (Sender<Request>, Receiver<Reply>) {
 fn run(
     target: &Target,
     operation: Operation,
+    profile: CredentialProfile,
     password: Option<Zeroizing<String>>,
 ) -> windows::Result<Output> {
     let address = &target.address;
@@ -168,24 +199,36 @@ fn run(
             .filter(|value| !value.is_empty())
             .ok_or_else(|| "disk serial number unavailable".into())
     };
-    let password = || password.ok_or_else(|| "Admin1 password unavailable".into());
+    let password = || password.ok_or_else(|| "Opal password unavailable".into());
     match operation {
         Operation::Inspect => {
             windows::inspect_disk(address, target.serial.as_deref()).map(Output::Inspection)
         }
         Operation::ReadLr0(rw) => {
-            windows::inspect_lr0(address, serial()?, rw, password).map(Output::Lr0)
+            windows::inspect_lr0(address, serial()?, profile, rw, password).map(Output::Lr0)
         }
         Operation::ReadRanges(range, rw) => {
-            windows::inspect_locking(address, serial()?, rw, range, password).map(Output::Ranges)
+            windows::inspect_locking(address, serial()?, profile, rw, range, password)
+                .map(Output::Ranges)
         }
         Operation::Diagnose(kind) => {
             windows::diagnose(address, serial()?, kind).map(Output::Diagnostic)
         }
-        Operation::Change(operation, manage_mount) => {
-            windows::set_lr0(address, serial()?, operation, manage_mount, password)
-                .map(Output::Transition)
+        Operation::Provision(step) => {
+            windows::provision(address, serial()?, step, profile, password).map(Output::Provision)
         }
+        Operation::RevertPsid => {
+            windows::revert_psid(address, serial()?, password).map(Output::Reverted)
+        }
+        Operation::Change(operation, manage_mount) => windows::set_lr0(
+            address,
+            serial()?,
+            profile,
+            operation,
+            manage_mount,
+            password,
+        )
+        .map(Output::Transition),
     }
 }
 
